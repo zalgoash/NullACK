@@ -15,9 +15,15 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 public class Hook implements IXposedHookLoadPackage {
 
     private static final boolean DROP_SMS = false;
+    private static final boolean BLOCK_SPECIAL_SMS = true;
+    private static final boolean BLOCK_WAP_PUSH = true;
+    private static final boolean BLOCK_DATA_SMS = true;
+
     private static final int RESULT_HANDLED = 1;
     private static final int RESULT_GENERIC_ERROR = 2;
     private static final int GSM_CAUSE_UNSPECIFIED = 0xff;
+    private static final int PORT_WAP_PUSH = 2948;
+    private static final int PORT_WAP_PUSH_SECURE = 2949;
 
     private final ThreadLocal<Boolean> nackGsm = ThreadLocal.withInitial(() -> false);
     private final ThreadLocal<Boolean> nackIms = ThreadLocal.withInitial(() -> false);
@@ -50,6 +56,9 @@ public class Hook implements IXposedHookLoadPackage {
                     return;
                 }
 
+                String special = specialType(sms);
+                boolean block = DROP_SMS || shouldBlock(special);
+
                 String key = smsKey(sms);
                 boolean dup;
                 synchronized (seen) {
@@ -59,9 +68,11 @@ public class Hook implements IXposedHookLoadPackage {
                     }
                 }
 
-                logSpecialSms("GSM", sms, dup);
+                if (special != null) {
+                    logSpecialSms(special, "GSM", sms, block, dup);
+                }
 
-                if (DROP_SMS || dup) {
+                if (block || dup) {
                     sendGsmNack(param.thisObject);
                     param.setResult(null);
                     return;
@@ -85,6 +96,9 @@ public class Hook implements IXposedHookLoadPackage {
                     return;
                 }
 
+                String special = specialType(sms);
+                boolean block = DROP_SMS || shouldBlock(special);
+
                 String key = smsKey(sms);
                 boolean dup;
                 synchronized (seen) {
@@ -94,9 +108,11 @@ public class Hook implements IXposedHookLoadPackage {
                     }
                 }
 
-                logSpecialSms("IMS", sms, dup);
+                if (special != null) {
+                    logSpecialSms(special, "IMS", sms, block, dup);
+                }
 
-                if (DROP_SMS || dup) {
+                if (block || dup) {
                     sendImsNack(XposedHelpers.getObjectField(param.args[0], "userObj"));
                     param.setResult(null);
                     return;
@@ -152,6 +168,23 @@ public class Hook implements IXposedHookLoadPackage {
                 }
             });
         }
+
+        Class<?> wapPush = XposedHelpers.findClassIfExists("com.android.internal.telephony.WapPushOverSms", cl);
+        if (wapPush != null) {
+            XposedBridge.hookAllMethods(wapPush, "dispatchWapPdu", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (!BLOCK_WAP_PUSH) {
+                        return;
+                    }
+                    int len = param.args.length > 0 && param.args[0] instanceof byte[]
+                        ? ((byte[]) param.args[0]).length
+                        : 0;
+                    XposedBridge.log("[SmsAlert] type=WAP_PUSH_DISPATCH blocked=true pduLen=" + len);
+                    param.setResult(RESULT_GENERIC_ERROR);
+                }
+            });
+        }
     }
 
     private static SmsMessage getSms(Object[] args) {
@@ -167,6 +200,66 @@ public class Hook implements IXposedHookLoadPackage {
         } catch (Throwable ignored) {
             return null;
         }
+    }
+
+    private static int getDestPort(SmsMessage sms) {
+        try {
+            Object wrapped = XposedHelpers.getObjectField(sms, "mWrappedSmsMessage");
+            if (wrapped == null) {
+                return -1;
+            }
+            Object udh = XposedHelpers.callMethod(wrapped, "getUserDataHeader");
+            if (udh == null) {
+                return -1;
+            }
+            Object portAddrs = XposedHelpers.getObjectField(udh, "portAddrs");
+            if (portAddrs == null) {
+                return -1;
+            }
+            return XposedHelpers.getIntField(portAddrs, "destPort");
+        } catch (Throwable ignored) {
+            return -1;
+        }
+    }
+
+    private static String specialType(SmsMessage sms) {
+        try {
+            int pid = sms.getProtocolIdentifier();
+            SmsMessage.MessageClass cls = sms.getMessageClass();
+
+            if (pid == 0x40) {
+                return "TYPE_0";
+            }
+            if (pid >= 0x7c && pid <= 0x7f) {
+                return "USIM_OTA";
+            }
+
+            int port = getDestPort(sms);
+            if (port == PORT_WAP_PUSH || port == PORT_WAP_PUSH_SECURE) {
+                return "WAP_PUSH";
+            }
+            if (cls == SmsMessage.MessageClass.CLASS_0) {
+                return "CLASS_0";
+            }
+            if (port >= 0) {
+                return "DATA_PORT_" + port;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static boolean shouldBlock(String type) {
+        if (type == null) {
+            return false;
+        }
+        if ("WAP_PUSH".equals(type)) {
+            return BLOCK_WAP_PUSH;
+        }
+        if (type.startsWith("DATA_PORT_")) {
+            return BLOCK_DATA_SMS;
+        }
+        return BLOCK_SPECIAL_SMS;
     }
 
     private static void sendGsmNack(Object handler) {
@@ -193,33 +286,20 @@ public class Hook implements IXposedHookLoadPackage {
         }
     }
 
-    private static void logSpecialSms(String path, SmsMessage sms, boolean dup) {
+    private static void logSpecialSms(String type, String path, SmsMessage sms, boolean blocked, boolean dup) {
         try {
-            int pid = sms.getProtocolIdentifier();
-            SmsMessage.MessageClass cls = sms.getMessageClass();
-            String type = null;
-
-            if (pid == 0x40) {
-                type = "TYPE_0";
-            } else if (cls == SmsMessage.MessageClass.CLASS_2 && (pid == 0x7f || pid == 0x7c)) {
-                type = "USIM_OTA";
-            } else if (cls == SmsMessage.MessageClass.CLASS_0) {
-                type = "CLASS_0";
-            }
-
-            if (type == null) {
-                return;
-            }
-
             byte[] pdu = sms.getPdu();
+            int port = getDestPort(sms);
             XposedBridge.log(
                 "[SmsAlert] type=" + type
                     + " path=" + path
+                    + " blocked=" + blocked
                     + " dup=" + dup
                     + " from=" + sms.getOriginatingAddress()
                     + " smsc=" + sms.getServiceCenterAddress()
-                    + " pid=0x" + Integer.toHexString(pid)
-                    + " cls=" + cls
+                    + " pid=0x" + Integer.toHexString(sms.getProtocolIdentifier())
+                    + " cls=" + sms.getMessageClass()
+                    + " port=" + port
                     + " pduLen=" + (pdu != null ? pdu.length : 0)
             );
         } catch (Throwable ignored) {
