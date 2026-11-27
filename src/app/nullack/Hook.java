@@ -59,6 +59,8 @@ public class Hook implements IXposedHookLoadPackage {
                     }
                 }
 
+                logSpecialSms("GSM", sms, dup);
+
                 if (DROP_SMS || dup) {
                     sendGsmNack(param.thisObject);
                     param.setResult(null);
@@ -91,6 +93,8 @@ public class Hook implements IXposedHookLoadPackage {
                         seen.put(key, Boolean.TRUE);
                     }
                 }
+
+                logSpecialSms("IMS", sms, dup);
 
                 if (DROP_SMS || dup) {
                     sendImsNack(XposedHelpers.getObjectField(param.args[0], "userObj"));
@@ -185,6 +189,39 @@ public class Hook implements IXposedHookLoadPackage {
         }
         try {
             XposedHelpers.callMethod(cb, "onSmsInjectedResult", RESULT_GENERIC_ERROR);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void logSpecialSms(String path, SmsMessage sms, boolean dup) {
+        try {
+            int pid = sms.getProtocolIdentifier();
+            SmsMessage.MessageClass cls = sms.getMessageClass();
+            String type = null;
+
+            if (pid == 0x40) {
+                type = "TYPE_0";
+            } else if (cls == SmsMessage.MessageClass.CLASS_2 && (pid == 0x7f || pid == 0x7c)) {
+                type = "USIM_OTA";
+            } else if (cls == SmsMessage.MessageClass.CLASS_0) {
+                type = "CLASS_0";
+            }
+
+            if (type == null) {
+                return;
+            }
+
+            byte[] pdu = sms.getPdu();
+            XposedBridge.log(
+                "[SmsAlert] type=" + type
+                    + " path=" + path
+                    + " dup=" + dup
+                    + " from=" + sms.getOriginatingAddress()
+                    + " smsc=" + sms.getServiceCenterAddress()
+                    + " pid=0x" + Integer.toHexString(pid)
+                    + " cls=" + cls
+                    + " pduLen=" + (pdu != null ? pdu.length : 0)
+            );
         } catch (Throwable ignored) {
         }
     }
