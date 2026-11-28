@@ -20,7 +20,7 @@ aapt2 link -I libs/android.jar \
 javac -g:none -source 11 -target 11 \
     -cp libs/android.jar:libs/api-82.jar \
     -d build/classes \
-    src/app/nullack/Hook.java
+    $(find src -name '*.java')
 
 d8 --release --min-api 26 \
     --lib libs/android.jar \
