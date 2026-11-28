@@ -1,4 +1,4 @@
-package app.nullack;
+package org.codeberg.user.nullack;
 
 import android.os.Message;
 import android.telephony.SmsMessage;
