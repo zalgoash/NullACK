@@ -46,6 +46,7 @@ public class Hook implements IXposedHookLoadPackage {
             + "sms.block_wap_push=true\n"
             + "sms.block_data=true\n"
             + "call.nullstate=false\n"
+            + "call.volte_nullstate=false\n"
             + "call.notify=true\n"
             + "call.return_delay_ms=4000\n"
             + "call.cooldown_ms=8000\n"
@@ -76,6 +77,7 @@ public class Hook implements IXposedHookLoadPackage {
     };
 
     private final Map<Integer, Long> lastBounce = new ConcurrentHashMap<>();
+    private final Map<Integer, Long> lastVolteNotif = new ConcurrentHashMap<>();
     private final Map<Integer, Boolean> bouncing = new ConcurrentHashMap<>();
     private final Map<Integer, Integer> origRafMap = new ConcurrentHashMap<>();
     private final Map<Integer, Integer> notifIds = new ConcurrentHashMap<>();
@@ -88,6 +90,7 @@ public class Hook implements IXposedHookLoadPackage {
         boolean smsBlockWapPush = true;
         boolean smsBlockData = true;
         boolean callNullstate = false;
+        boolean callVolteNullstate = false;
         boolean callNotify = true;
         long callReturnDelayMs = 4000L;
         long callCooldownMs = 8000L;
@@ -106,6 +109,7 @@ public class Hook implements IXposedHookLoadPackage {
         ClassLoader cl = lpparam.classLoader;
         hookSms(cl);
         hookCalls(cl);
+        hookVolte(cl);
     }
 
     private void hookSms(ClassLoader cl) {
@@ -407,12 +411,63 @@ public class Hook implements IXposedHookLoadPackage {
             XposedBridge.hookAllMethods(phoneCls, "notifyNewRingingConnectionP", new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
-                    if (Boolean.TRUE.equals(bouncing.get(phoneId(param.thisObject)))) {
+                    int sim = phoneId(param.thisObject);
+                    if (Boolean.TRUE.equals(bouncing.get(sim))) {
+                        param.setResult(null);
+                        return;
+                    }
+                    if (param.args.length > 0 && isImsConn(param.args[0])) {
+                        Cfg c = readCfg();
+                        if (!c.callVolteNullstate) {
+                            return;
+                        }
+                        String num = connAddress(param.args[0]);
+                        writeLog(c, "volte_p sim=" + sim + " num=" + (num != null ? num : "unknown"));
+                        if (c.callNotify) {
+                            notifyVolteBlocked(c, param.thisObject, sim, num);
+                        }
                         param.setResult(null);
                     }
                 }
             });
         }
+    }
+
+    private void hookVolte(ClassLoader cl) {
+        Class<?> imsPhone = XposedHelpers.findClassIfExists("com.android.internal.telephony.imsphone.ImsPhone", cl);
+        if (imsPhone == null) {
+            return;
+        }
+
+        XposedBridge.hookAllMethods(imsPhone, "notifyNewRingingConnection", new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                try {
+                    Cfg c = readCfg();
+                    if (!c.callVolteNullstate) {
+                        return;
+                    }
+                    int sim = phoneId(param.thisObject);
+                    String num = param.args.length > 0 ? connAddress(param.args[0]) : null;
+                    writeLog(c, "volte sim=" + sim + " num=" + (num != null ? num : "unknown"));
+                    if (c.callNotify) {
+                        notifyVolteBlocked(c, param.thisObject, sim, num);
+                    }
+                    param.setResult(null);
+                } catch (Throwable t) {
+                    writeLog(cfg, "volte err=" + t.getMessage());
+                }
+            }
+        });
+
+        XposedBridge.hookAllMethods(imsPhone, "notifyIncomingRing", new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                if (readCfg().callVolteNullstate) {
+                    param.setResult(null);
+                }
+            }
+        });
     }
 
     private synchronized Handler handler() {
@@ -516,6 +571,16 @@ public class Hook implements IXposedHookLoadPackage {
         }
     }
 
+    private void notifyVolteBlocked(Cfg c, Object phone, int sim, String number) {
+        long now = System.currentTimeMillis();
+        Long prev = lastVolteNotif.get(sim);
+        if (prev != null && (now - prev) < 2000L) {
+            return;
+        }
+        lastVolteNotif.put(sim, now);
+        notifyBlocked(c, defaultPhone(phone), sim, number, false);
+    }
+
     private void notifyBlocked(Cfg c, Object phone, int sim, String number, boolean update) {
         if (phone == null) {
             return;
@@ -617,6 +682,7 @@ public class Hook implements IXposedHookLoadPackage {
                 next.smsBlockWapPush = boolProp(p, "sms.block_wap_push", true);
                 next.smsBlockData = boolProp(p, "sms.block_data", true);
                 next.callNullstate = boolProp(p, "call.nullstate", false);
+                next.callVolteNullstate = boolProp(p, "call.volte_nullstate", false);
                 next.callNotify = boolProp(p, "call.notify", true);
                 next.callReturnDelayMs = longProp(p, "call.return_delay_ms", 4000L, 500L, 30000L);
                 next.callCooldownMs = longProp(p, "call.cooldown_ms", 8000L, 1000L, 60000L);
@@ -857,6 +923,36 @@ public class Hook implements IXposedHookLoadPackage {
         } catch (Throwable ignored) {
             return false;
         }
+    }
+
+    private static boolean isImsConn(Object conn) {
+        return conn != null && conn.getClass().getName().contains("ImsPhoneConnection");
+    }
+
+    private static String connAddress(Object conn) {
+        if (conn == null) {
+            return null;
+        }
+        try {
+            Object addr = XposedHelpers.callMethod(conn, "getAddress");
+            return addr instanceof String ? (String) addr : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static Object defaultPhone(Object phone) {
+        if (phone == null) {
+            return null;
+        }
+        try {
+            Object def = XposedHelpers.callMethod(phone, "getDefaultPhone");
+            if (def != null) {
+                return def;
+            }
+        } catch (Throwable ignored) {
+        }
+        return phone;
     }
 
     private static boolean isLteRat(int rat) {
