@@ -9,6 +9,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Message;
+import android.os.PersistableBundle;
 import android.telephony.SmsMessage;
 
 import java.io.File;
@@ -45,11 +46,16 @@ public class Hook implements IXposedHookLoadPackage {
             + "sms.block_special=true\n"
             + "sms.block_wap_push=true\n"
             + "sms.block_data=true\n"
+            + "sms.notify_class0=true\n"
             + "call.nullstate=false\n"
             + "call.volte_nullstate=false\n"
             + "call.notify=true\n"
             + "call.return_delay_ms=4000\n"
             + "call.cooldown_ms=8000\n"
+            + "net.block_2g=false\n"
+            + "net.block_supl=false\n"
+            + "net.block_eap_sim=false\n"
+            + "ims.block_uce=false\n"
             + "debug.log=false\n";
 
     private static final int RESULT_HANDLED = 1;
@@ -59,9 +65,13 @@ public class Hook implements IXposedHookLoadPackage {
     private static final int PORT_WAP_PUSH_SECURE = 2949;
     private static final int MODE_LTE_ONLY = 11;
     private static final int MODE_AUTO_FALLBACK = 9;
+    private static final int APPTYPE_ISIM = 5;
+    private static final int AUTHTYPE_EAP_SIM = 128;
+    private static final int AUTHTYPE_EAP_AKA = 129;
 
     private static final Object CFG_LOCK = new Object();
     private static volatile Cfg cfg = new Cfg();
+    private static volatile boolean suplBlockedFlag = false;
     private static long cfgMtime = -1L;
     private static long cfgSize = -1L;
     private static String cfgPath;
@@ -78,6 +88,7 @@ public class Hook implements IXposedHookLoadPackage {
 
     private final Map<Integer, Long> lastBounce = new ConcurrentHashMap<>();
     private final Map<Integer, Long> lastVolteNotif = new ConcurrentHashMap<>();
+    private final Map<Integer, Long> last2gStrip = new ConcurrentHashMap<>();
     private final Map<Integer, Boolean> bouncing = new ConcurrentHashMap<>();
     private final Map<Integer, Integer> origRafMap = new ConcurrentHashMap<>();
     private final Map<Integer, Integer> notifIds = new ConcurrentHashMap<>();
@@ -89,16 +100,28 @@ public class Hook implements IXposedHookLoadPackage {
         boolean smsBlockSpecial = true;
         boolean smsBlockWapPush = true;
         boolean smsBlockData = true;
+        boolean smsNotifyClass0 = true;
         boolean callNullstate = false;
         boolean callVolteNullstate = false;
         boolean callNotify = true;
         long callReturnDelayMs = 4000L;
         long callCooldownMs = 8000L;
+        boolean netBlock2g = false;
+        boolean netBlockSupl = false;
+        boolean netBlockEapSim = false;
+        boolean imsBlockUce = false;
         boolean debugLog = false;
     }
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
+        ClassLoader cl = lpparam.classLoader;
+
+        if ("android".equals(lpparam.packageName)) {
+            hookSystemGnss(cl);
+            return;
+        }
+
         if (!"com.android.phone".equals(lpparam.packageName)) {
             return;
         }
@@ -106,10 +129,12 @@ public class Hook implements IXposedHookLoadPackage {
         Cfg c = readCfg();
         writeLog(c, "init sdk=" + Build.VERSION.SDK_INT + " model=" + Build.MODEL);
 
-        ClassLoader cl = lpparam.classLoader;
         hookSms(cl);
         hookCalls(cl);
         hookVolte(cl);
+        hookBlock2g(cl);
+        hookCarrierConfig(cl);
+        hookPrivacy(cl);
     }
 
     private void hookSms(ClassLoader cl) {
@@ -136,7 +161,7 @@ public class Hook implements IXposedHookLoadPackage {
                     String key = smsKey(sms);
                     synchronized (seen) {
                         dup = seen.containsKey(key);
-                        if (!dup && !c.smsDropAll && c.smsNack) {
+                        if (!dup && (c.smsNack || "CLASS_0".equals(special))) {
                             seen.put(key, Boolean.TRUE);
                         }
                     }
@@ -144,6 +169,10 @@ public class Hook implements IXposedHookLoadPackage {
 
                 if (special != null) {
                     logSpecialSms(c, special, "GSM", sms, block, dup);
+                }
+
+                if (block && "CLASS_0".equals(special) && !dup && c.smsNotifyClass0) {
+                    notifyClass0(c, param.thisObject, "GSM", sms);
                 }
 
                 if (block || (c.smsNack && dup)) {
@@ -181,7 +210,7 @@ public class Hook implements IXposedHookLoadPackage {
                     String key = smsKey(sms);
                     synchronized (seen) {
                         dup = seen.containsKey(key);
-                        if (!dup && !c.smsDropAll && c.smsNack) {
+                        if (!dup && (c.smsNack || "CLASS_0".equals(special))) {
                             seen.put(key, Boolean.TRUE);
                         }
                     }
@@ -189,6 +218,10 @@ public class Hook implements IXposedHookLoadPackage {
 
                 if (special != null) {
                     logSpecialSms(c, special, "IMS", sms, block, dup);
+                }
+
+                if (block && "CLASS_0".equals(special) && !dup && c.smsNotifyClass0) {
+                    notifyClass0(c, param.thisObject, "IMS", sms);
                 }
 
                 if (block || (c.smsNack && dup)) {
@@ -279,7 +312,7 @@ public class Hook implements IXposedHookLoadPackage {
                 protected void beforeHookedMethod(MethodHookParam param) {
                     try {
                         Cfg c = readCfg();
-                        if (!c.callNullstate || param.args.length < 2 || param.args[1] == null) {
+                        if ((!c.callNullstate && !c.netBlock2g) || param.args.length < 2 || param.args[1] == null) {
                             return;
                         }
 
@@ -298,21 +331,21 @@ public class Hook implements IXposedHookLoadPackage {
                         }
 
                         int tech = ((Number) XposedHelpers.callMethod(res, "getAccessNetworkTechnology")).intValue();
-                        if (!isCsTech(tech)) {
-                            return;
-                        }
-
-                        Object oldSs = XposedHelpers.getObjectField(param.thisObject, "mSS");
                         Object phone = XposedHelpers.getObjectField(param.thisObject, "mPhone");
-                        if (oldSs == null || phone == null) {
+                        if (phone == null) {
                             return;
                         }
 
-                        if (isLteRat(voiceRat(oldSs)) || isLteRat(dataRat(oldSs))) {
-                            if (callBusy(phone)) {
+                        if (c.callNullstate && isCsTech(tech)) {
+                            Object oldSs = XposedHelpers.getObjectField(param.thisObject, "mSS");
+                            if (oldSs != null && (isLteRat(voiceRat(oldSs)) || isLteRat(dataRat(oldSs))) && !callBusy(phone)) {
+                                bounce(c, phoneId(phone), getRil(phone), phone, cl);
                                 return;
                             }
-                            bounce(c, phoneId(phone), getRil(phone), phone, cl);
+                        }
+
+                        if (c.netBlock2g && is2g(tech) && !callBusy(phone)) {
+                            enforceNo2g(c, phone, cl);
                         }
                     } catch (Throwable t) {
                         writeLog(cfg, "pollResult err=" + t.getMessage());
@@ -325,7 +358,7 @@ public class Hook implements IXposedHookLoadPackage {
                 protected void beforeHookedMethod(MethodHookParam param) {
                     try {
                         Cfg c = readCfg();
-                        if (!c.callNullstate) {
+                        if (!c.callNullstate && !c.netBlock2g) {
                             return;
                         }
 
@@ -340,16 +373,20 @@ public class Hook implements IXposedHookLoadPackage {
                         int od = dataRat(oldSs);
                         int nv = voiceRat(newSs);
                         int nd = dataRat(newSs);
-                        if (ov == nv && od == nd) {
-                            return;
+
+                        if (c.callNullstate && (ov != nv || od != nd)) {
+                            boolean wasLte = isLteRat(ov) || isLteRat(od);
+                            boolean nowCs = isCsRat(nv) || isCsRat(nd);
+                            boolean stillLte = isLteRat(nv) || isLteRat(nd);
+
+                            if (wasLte && nowCs && !stillLte && !callBusy(phone)) {
+                                bounce(c, phoneId(phone), getRil(phone), phone, cl);
+                                return;
+                            }
                         }
 
-                        boolean wasLte = isLteRat(ov) || isLteRat(od);
-                        boolean nowCs = isCsRat(nv) || isCsRat(nd);
-                        boolean stillLte = isLteRat(nv) || isLteRat(nd);
-
-                        if (wasLte && nowCs && !stillLte && !callBusy(phone)) {
-                            bounce(c, phoneId(phone), getRil(phone), phone, cl);
+                        if (c.netBlock2g && (is2g(nv) || is2g(nd)) && !callBusy(phone)) {
+                            enforceNo2g(c, phone, cl);
                         }
                     } catch (Throwable t) {
                         writeLog(cfg, "pollDone err=" + t.getMessage());
@@ -470,11 +507,328 @@ public class Hook implements IXposedHookLoadPackage {
         });
     }
 
+    private void hookBlock2g(ClassLoader cl) {
+        Class<?> ril = XposedHelpers.findClassIfExists("com.android.internal.telephony.RIL", cl);
+        if (ril != null) {
+            XposedBridge.hookAllMethods(ril, "setAllowedNetworkTypesBitmap", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    Cfg c = readCfg();
+                    if (!c.netBlock2g || param.args.length == 0 || !(param.args[0] instanceof Number)) {
+                        return;
+                    }
+                    int cur = ((Number) param.args[0]).intValue();
+                    int next = strip2g(cur, cl);
+                    if (next != cur) {
+                        writeLog(c, "strip2g ril raf=" + cur + "->" + next);
+                        param.args[0] = next;
+                    }
+                }
+            });
+
+            XposedBridge.hookAllMethods(ril, "setPreferredNetworkType", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    Cfg c = readCfg();
+                    if (!c.netBlock2g || param.args.length == 0 || !(param.args[0] instanceof Number)) {
+                        return;
+                    }
+                    int mode = ((Number) param.args[0]).intValue();
+                    int raf = rafFromMode(cl, mode);
+                    int nextRaf = strip2g(raf, cl);
+                    if (nextRaf != raf) {
+                        int nextMode = modeFromRaf(cl, nextRaf);
+                        writeLog(c, "strip2g ril mode=" + mode + "->" + nextMode);
+                        param.args[0] = nextMode;
+                    }
+                }
+            });
+        }
+
+        Class<?> phoneCls = XposedHelpers.findClassIfExists("com.android.internal.telephony.Phone", cl);
+        if (phoneCls != null) {
+            XposedBridge.hookAllMethods(phoneCls, "setAllowedNetworkTypes", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    Cfg c = readCfg();
+                    if (!c.netBlock2g || param.args.length < 2 || !(param.args[1] instanceof Number)) {
+                        return;
+                    }
+                    long cur = ((Number) param.args[1]).longValue();
+                    long next = strip2gLong(cur, cl);
+                    if (next != cur) {
+                        writeLog(c, "strip2g phone raf=" + cur + "->" + next);
+                        param.args[1] = next;
+                    }
+                }
+            });
+
+            XposedBridge.hookAllMethods(phoneCls, "setPreferredNetworkType", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    Cfg c = readCfg();
+                    if (!c.netBlock2g || param.args.length == 0 || !(param.args[0] instanceof Number)) {
+                        return;
+                    }
+                    int mode = ((Number) param.args[0]).intValue();
+                    int raf = rafFromMode(cl, mode);
+                    int nextRaf = strip2g(raf, cl);
+                    if (nextRaf != raf) {
+                        int nextMode = modeFromRaf(cl, nextRaf);
+                        writeLog(c, "strip2g phone mode=" + mode + "->" + nextMode);
+                        param.args[0] = nextMode;
+                    }
+                }
+            });
+        }
+    }
+
+    private void hookCarrierConfig(ClassLoader cl) {
+        Class<?> loader = XposedHelpers.findClassIfExists("com.android.phone.CarrierConfigLoader", cl);
+        if (loader == null) {
+            return;
+        }
+
+        XC_MethodHook cfgHook = new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                Object res = param.getResult();
+                if (!(res instanceof PersistableBundle)) {
+                    return;
+                }
+                Cfg c = readCfg();
+                if (!c.netBlockSupl && !c.imsBlockUce && !c.netBlockEapSim) {
+                    return;
+                }
+
+                PersistableBundle b = new PersistableBundle((PersistableBundle) res);
+
+                if (c.netBlockSupl) {
+                    b.putString("gps.supl_host", "");
+                    b.putString("gps.supl_port", "0");
+                    b.putString("gps.supl_mode", "0");
+                    b.putString("gps.supl_es", "0");
+                    b.putString("gps.use_emergency_pdn_for_emergency_supl", "0");
+                    b.putString("gps.lpp_profile", "0");
+                    b.putString("gps.a_glonass_pos_protocol_select", "0");
+                    b.putBoolean("gps.persist_lpp_mode_bool", false);
+                }
+
+                if (c.imsBlockUce) {
+                    b.putBoolean("use_rcs_presence_bool", false);
+                    b.putBoolean("use_rcs_sip_options_bool", false);
+                    b.putBoolean("use_acs_for_rcs_bool", false);
+                    b.putBoolean("ims.enable_presence_publish_bool", false);
+                    b.putBoolean("ims.enable_presence_capability_exchange_bool", false);
+                    b.putBoolean("ims.enable_presence_group_subscribe_bool", false);
+                    b.putBoolean("ims.rcs_bulk_capability_exchange_bool", false);
+                }
+
+                if (c.netBlockEapSim) {
+                    b.putStringArray("carrier_wifi_string_array", new String[0]);
+                    b.putInt("imsi_key_availability_int", 0);
+                    b.putString("imsi_key_download_url_string", "");
+                    b.putBoolean("enable_eap_method_prefix_bool", false);
+                }
+
+                param.setResult(b);
+            }
+        };
+
+        XposedBridge.hookAllMethods(loader, "getConfigForSubId", cfgHook);
+        XposedBridge.hookAllMethods(loader, "getConfigForSubIdWithFeature", cfgHook);
+        XposedBridge.hookAllMethods(loader, "getConfigSubsetForSubIdWithFeature", cfgHook);
+        XposedBridge.hookAllMethods(loader, "getConfigByComponentForSubId", cfgHook);
+    }
+
+    private void hookPrivacy(ClassLoader cl) {
+        Class<?> uce = XposedHelpers.findClassIfExists("com.android.ims.rcs.uce.UceController", cl);
+        if (uce != null) {
+            XC_MethodHook blockUce = new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    Cfg c = readCfg();
+                    if (!c.imsBlockUce) {
+                        return;
+                    }
+                    writeLog(c, "uce blocked=" + param.method.getName());
+                    param.setResult(null);
+                }
+            };
+            XposedBridge.hookAllMethods(uce, "requestCapabilities", blockUce);
+            XposedBridge.hookAllMethods(uce, "requestAvailability", blockUce);
+            XposedBridge.hookAllMethods(uce, "onRequestPublishCapabilitiesFromService", blockUce);
+        }
+
+        Class<?> pub = XposedHelpers.findClassIfExists("com.android.ims.rcs.uce.presence.publish.PublishControllerImpl", cl);
+        if (pub != null) {
+            XC_MethodHook blockPub = new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    Cfg c = readCfg();
+                    if (!c.imsBlockUce) {
+                        return;
+                    }
+                    writeLog(c, "publish blocked=" + param.method.getName());
+                    param.setResult(null);
+                }
+            };
+            XposedBridge.hookAllMethods(pub, "requestPublishCapabilitiesFromService", blockPub);
+            XposedBridge.hookAllMethods(pub, "publish", blockPub);
+        }
+
+        Class<?> rcsUce = XposedHelpers.findClassIfExists("android.telephony.ims.RcsUceAdapter", cl);
+        if (rcsUce != null) {
+            XposedBridge.hookAllMethods(rcsUce, "isUceSettingEnabled", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (readCfg().imsBlockUce) {
+                        param.setResult(false);
+                    }
+                }
+            });
+        }
+
+        Class<?> pim = XposedHelpers.findClassIfExists("com.android.phone.PhoneInterfaceManager", cl);
+        if (pim != null) {
+            XposedBridge.hookAllMethods(pim, "getIccAuthentication", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    Cfg c = readCfg();
+                    if (!c.netBlockEapSim) {
+                        return;
+                    }
+                    int appType = -1;
+                    int authType = -1;
+                    if (param.args.length >= 4 && param.args[1] instanceof Integer && param.args[2] instanceof Integer) {
+                        appType = (Integer) param.args[1];
+                        authType = (Integer) param.args[2];
+                    } else if (param.args.length >= 3 && param.args[0] instanceof Integer && param.args[1] instanceof Integer) {
+                        appType = (Integer) param.args[0];
+                        authType = (Integer) param.args[1];
+                    }
+                    if (appType != APPTYPE_ISIM && (authType == AUTHTYPE_EAP_SIM || authType == AUTHTYPE_EAP_AKA)) {
+                        writeLog(c, "eap_sim blocked app=" + appType + " auth=" + authType);
+                        param.setResult(null);
+                    }
+                }
+            });
+        }
+    }
+
+    private void hookSystemGnss(ClassLoader cl) {
+        Class<?> ccm = XposedHelpers.findClassIfExists("android.telephony.CarrierConfigManager", cl);
+        if (ccm != null) {
+            XC_MethodHook syncHook = new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    Object res = param.getResult();
+                    if (res instanceof PersistableBundle) {
+                        PersistableBundle b = (PersistableBundle) res;
+                        if (b.containsKey("gps.supl_mode") && b.containsKey("gps.supl_host")) {
+                            suplBlockedFlag = "0".equals(b.getString("gps.supl_mode"))
+                                && "".equals(b.getString("gps.supl_host"));
+                        }
+                    }
+                }
+            };
+            XposedBridge.hookAllMethods(ccm, "getConfigForSubId", syncHook);
+            XposedBridge.hookAllMethods(ccm, "getConfigByComponentForSubId", syncHook);
+        }
+
+        Class<?> ni = XposedHelpers.findClassIfExists("com.android.internal.location.GpsNetInitiatedHandler", cl);
+        if (ni != null) {
+            XposedBridge.hookAllMethods(ni, "handleNiNotification", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (!isSuplBlocked()) {
+                        return;
+                    }
+                    XposedBridge.log("[GnssAlert] blocked MT-LR NI notification");
+                    param.setResult(null);
+                }
+            });
+        }
+
+        Class<?> agps = XposedHelpers.findClassIfExists("com.android.server.location.gnss.GnssNetworkConnectivityHandler", cl);
+        if (agps != null) {
+            XposedBridge.hookAllMethods(agps, "onReportAGpsStatus", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (isSuplBlocked()) {
+                        param.setResult(null);
+                    }
+                }
+            });
+        }
+
+        Class<?> gnssCfg = XposedHelpers.findClassIfExists("com.android.server.location.gnss.GnssConfiguration", cl);
+        if (gnssCfg != null) {
+            XposedBridge.hookAllMethods(gnssCfg, "getSuplHost", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (isSuplBlocked()) {
+                        param.setResult("");
+                    }
+                }
+            });
+
+            XC_MethodHook zeroHook = new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (isSuplBlocked()) {
+                        param.setResult(0);
+                    }
+                }
+            };
+            XposedBridge.hookAllMethods(gnssCfg, "getSuplPort", zeroHook);
+            XposedBridge.hookAllMethods(gnssCfg, "getSuplMode", zeroHook);
+            XposedBridge.hookAllMethods(gnssCfg, "getSuplEs", zeroHook);
+            XposedBridge.hookAllMethods(gnssCfg, "getLppProfile", zeroHook);
+
+            XposedBridge.hookAllMethods(gnssCfg, "isLongTermPsdsServerConfigured", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (isSuplBlocked()) {
+                        param.setResult(false);
+                    }
+                }
+            });
+        }
+    }
+
+    private static boolean isSuplBlocked() {
+        return readCfg().netBlockSupl || suplBlockedFlag;
+    }
+
     private synchronized Handler handler() {
         if (mainHandler == null) {
             mainHandler = new Handler(Looper.getMainLooper());
         }
         return mainHandler;
+    }
+
+    private synchronized void enforceNo2g(Cfg c, Object phone, ClassLoader cl) {
+        int sim = phoneId(phone);
+        if (Boolean.TRUE.equals(bouncing.get(sim))) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        Long prev = last2gStrip.get(sim);
+        if (prev != null && (now - prev) < 10000L) {
+            return;
+        }
+        int cur = effectiveRaf(phone);
+        if (cur == 0) {
+            return;
+        }
+        int next = strip2g(cur, cl);
+        if (next == cur) {
+            return;
+        }
+        last2gStrip.put(sim, now);
+        writeLog(c, "enforce_no2g sim=" + sim + " raf=" + cur + "->" + next);
+        setNetMode(c, getRil(phone), phone, next, modeFromRaf(cl, next), "no2g");
     }
 
     private synchronized void bounce(Cfg c, int sim, Object ril, Object phone, ClassLoader cl) {
@@ -501,11 +855,12 @@ public class Hook implements IXposedHookLoadPackage {
             notifyBlocked(c, phone, sim, null, false);
         }
 
-        int restoreMode = modeFromRaf(cl, origRaf);
         handler().postDelayed(() -> {
             Cfg latest = readCfg();
-            writeLog(latest, "restore sim=" + sim + " raf=" + origRaf);
-            setNetMode(latest, ril, phone, origRaf, restoreMode, "restore");
+            int targetRaf = latest.netBlock2g ? strip2g(origRaf, cl) : origRaf;
+            int restoreMode = modeFromRaf(cl, targetRaf);
+            writeLog(latest, "restore sim=" + sim + " raf=" + targetRaf);
+            setNetMode(latest, ril, phone, targetRaf, restoreMode, "restore");
             bouncing.put(sim, false);
         }, c.callReturnDelayMs);
     }
@@ -566,6 +921,98 @@ public class Hook implements IXposedHookLoadPackage {
                     writeLog(c, "setNetMode err tag=" + tag + " msg=" + t.getMessage());
                 }
             }
+        } finally {
+            Binder.restoreCallingIdentity(token);
+        }
+    }
+
+    private void notifyClass0(Cfg c, Object handlerObj, String path, SmsMessage sms) {
+        long token = Binder.clearCallingIdentity();
+        try {
+            Object phone = null;
+            try {
+                phone = XposedHelpers.getObjectField(handlerObj, "mPhone");
+            } catch (Throwable ignored) {
+            }
+
+            Context ctx = null;
+            try {
+                ctx = (Context) XposedHelpers.getObjectField(handlerObj, "mContext");
+            } catch (Throwable ignored) {
+            }
+            if (ctx == null && phone != null) {
+                try {
+                    ctx = (Context) XposedHelpers.callMethod(phone, "getContext");
+                } catch (Throwable ignored) {
+                }
+            }
+            if (ctx == null) {
+                return;
+            }
+
+            NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) {
+                return;
+            }
+
+            if (Build.VERSION.SDK_INT >= 26) {
+                NotificationChannel ch = new NotificationChannel(
+                    NOTIF_CHANNEL,
+                    "NullState",
+                    NotificationManager.IMPORTANCE_HIGH
+                );
+                nm.createNotificationChannel(ch);
+            }
+
+            int sim = phoneId(phone);
+            String from = sms.getOriginatingAddress();
+            if (from == null || from.isEmpty()) {
+                from = "unknown";
+            }
+            String smsc = sms.getServiceCenterAddress();
+            if (smsc == null || smsc.isEmpty()) {
+                smsc = "unknown";
+            }
+            String body = sms.getMessageBody();
+            if (body == null) {
+                body = "";
+            }
+            int port = getDestPort(sms);
+            byte[] pdu = sms.getPdu();
+            int pduLen = pdu != null ? pdu.length : 0;
+            long ts = sms.getTimestampMillis();
+            String timeStr = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+                .format(new Date(ts > 0 ? ts : System.currentTimeMillis()));
+
+            String title = "Class 0 Blocked (SIM " + (sim + 1) + ")";
+            String summary = body.isEmpty() ? ("From " + from) : (from + ": " + body);
+            String detail = "From: " + from
+                + "\nSMSC: " + smsc
+                + "\nPath: " + path
+                + "\nTime: " + timeStr
+                + "\nPID: 0x" + Integer.toHexString(sms.getProtocolIdentifier())
+                + " | Port: " + port
+                + " | PDU: " + pduLen + "B"
+                + "\nBody: " + (body.isEmpty() ? "<empty>" : body);
+
+            Notification.Builder b = Build.VERSION.SDK_INT >= 26
+                ? new Notification.Builder(ctx, NOTIF_CHANNEL)
+                : new Notification.Builder(ctx);
+
+            Notification n = b
+                .setSmallIcon(android.R.drawable.stat_notify_error)
+                .setContentTitle(title)
+                .setContentText(summary)
+                .setStyle(new Notification.BigTextStyle().bigText(detail))
+                .setWhen(System.currentTimeMillis())
+                .setShowWhen(true)
+                .setAutoCancel(true)
+                .build();
+
+            int id = (int) (System.nanoTime() & 0x7fffffff);
+            nm.notify(id, n);
+        } catch (Throwable t) {
+            writeLog(c, "notifyClass0 err=" + t.getMessage());
         } finally {
             Binder.restoreCallingIdentity(token);
         }
@@ -681,11 +1128,16 @@ public class Hook implements IXposedHookLoadPackage {
                 next.smsBlockSpecial = boolProp(p, "sms.block_special", true);
                 next.smsBlockWapPush = boolProp(p, "sms.block_wap_push", true);
                 next.smsBlockData = boolProp(p, "sms.block_data", true);
+                next.smsNotifyClass0 = boolProp(p, "sms.notify_class0", true);
                 next.callNullstate = boolProp(p, "call.nullstate", false);
                 next.callVolteNullstate = boolProp(p, "call.volte_nullstate", false);
                 next.callNotify = boolProp(p, "call.notify", true);
                 next.callReturnDelayMs = longProp(p, "call.return_delay_ms", 4000L, 500L, 30000L);
                 next.callCooldownMs = longProp(p, "call.cooldown_ms", 8000L, 1000L, 60000L);
+                next.netBlock2g = boolProp(p, "net.block_2g", false);
+                next.netBlockSupl = boolProp(p, "net.block_supl", false);
+                next.netBlockEapSim = boolProp(p, "net.block_eap_sim", false);
+                next.imsBlockUce = boolProp(p, "ims.block_uce", false);
                 next.debugLog = boolProp(p, "debug.log", false);
 
                 cfg = next;
@@ -955,6 +1407,10 @@ public class Hook implements IXposedHookLoadPackage {
         return phone;
     }
 
+    private static boolean is2g(int tech) {
+        return tech == 1 || tech == 2 || tech == 16;
+    }
+
     private static boolean isLteRat(int rat) {
         return rat == 14 || rat == 19 || rat == 20;
     }
@@ -989,6 +1445,38 @@ public class Hook implements IXposedHookLoadPackage {
             default:
                 return false;
         }
+    }
+
+    private static int gsm2gMask(ClassLoader cl) {
+        try {
+            Class<?> raf = XposedHelpers.findClass("android.telephony.RadioAccessFamily", cl);
+            int m = XposedHelpers.getStaticIntField(raf, "RAF_GSM")
+                | XposedHelpers.getStaticIntField(raf, "RAF_GPRS")
+                | XposedHelpers.getStaticIntField(raf, "RAF_EDGE");
+            if (m != 0) {
+                return m;
+            }
+        } catch (Throwable ignored) {
+        }
+        return Build.VERSION.SDK_INT >= 30 ? 0x8003 : 0x10006;
+    }
+
+    private static int strip2g(int raf, ClassLoader cl) {
+        int mask = gsm2gMask(cl);
+        if ((raf & mask) == 0) {
+            return raf;
+        }
+        int next = raf & ~mask;
+        return next != 0 ? next : rafFromMode(cl, MODE_LTE_ONLY);
+    }
+
+    private static long strip2gLong(long raf, ClassLoader cl) {
+        long mask = gsm2gMask(cl) & 0xffffffffL;
+        if ((raf & mask) == 0L) {
+            return raf;
+        }
+        long next = raf & ~mask;
+        return next != 0L ? next : (rafFromMode(cl, MODE_LTE_ONLY) & 0xffffffffL);
     }
 
     private static int voiceRat(Object ss) {
