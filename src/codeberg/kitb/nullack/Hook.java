@@ -47,6 +47,7 @@ public class Hook implements IXposedHookLoadPackage {
             + "sms.block_wap_push=true\n"
             + "sms.block_data=true\n"
             + "sms.notify_class0=true\n"
+            + "alert.notify=true\n"
             + "call.nullstate=false\n"
             + "call.volte_nullstate=false\n"
             + "call.notify=true\n"
@@ -72,6 +73,8 @@ public class Hook implements IXposedHookLoadPackage {
     private static final Object CFG_LOCK = new Object();
     private static volatile Cfg cfg = new Cfg();
     private static volatile boolean suplBlockedFlag = false;
+    private static volatile boolean alertNotifyFlag = true;
+    private static volatile Context phoneCtx;
     private static long cfgMtime = -1L;
     private static long cfgSize = -1L;
     private static String cfgPath;
@@ -89,6 +92,8 @@ public class Hook implements IXposedHookLoadPackage {
     private final Map<Integer, Long> lastBounce = new ConcurrentHashMap<>();
     private final Map<Integer, Long> lastVolteNotif = new ConcurrentHashMap<>();
     private final Map<Integer, Long> last2gStrip = new ConcurrentHashMap<>();
+    private final Map<Integer, Long> lastEapNotif = new ConcurrentHashMap<>();
+    private final Map<String, Long> lastUceNotif = new ConcurrentHashMap<>();
     private final Map<Integer, Boolean> bouncing = new ConcurrentHashMap<>();
     private final Map<Integer, Integer> origRafMap = new ConcurrentHashMap<>();
     private final Map<Integer, Integer> notifIds = new ConcurrentHashMap<>();
@@ -101,6 +106,7 @@ public class Hook implements IXposedHookLoadPackage {
         boolean smsBlockWapPush = true;
         boolean smsBlockData = true;
         boolean smsNotifyClass0 = true;
+        boolean alertNotify = true;
         boolean callNullstate = false;
         boolean callVolteNullstate = false;
         boolean callNotify = true;
@@ -161,7 +167,7 @@ public class Hook implements IXposedHookLoadPackage {
                     String key = smsKey(sms);
                     synchronized (seen) {
                         dup = seen.containsKey(key);
-                        if (!dup && (c.smsNack || "CLASS_0".equals(special))) {
+                        if (!dup && (c.smsNack || special != null)) {
                             seen.put(key, Boolean.TRUE);
                         }
                     }
@@ -171,8 +177,8 @@ public class Hook implements IXposedHookLoadPackage {
                     logSpecialSms(c, special, "GSM", sms, block, dup);
                 }
 
-                if (block && "CLASS_0".equals(special) && !dup && c.smsNotifyClass0) {
-                    notifyClass0(c, param.thisObject, "GSM", sms);
+                if (block && special != null && !dup && shouldNotifySms(special, c)) {
+                    notifySmsAlert(c, param.thisObject, special, "GSM", sms);
                 }
 
                 if (block || (c.smsNack && dup)) {
@@ -210,7 +216,7 @@ public class Hook implements IXposedHookLoadPackage {
                     String key = smsKey(sms);
                     synchronized (seen) {
                         dup = seen.containsKey(key);
-                        if (!dup && (c.smsNack || "CLASS_0".equals(special))) {
+                        if (!dup && (c.smsNack || special != null)) {
                             seen.put(key, Boolean.TRUE);
                         }
                     }
@@ -220,8 +226,8 @@ public class Hook implements IXposedHookLoadPackage {
                     logSpecialSms(c, special, "IMS", sms, block, dup);
                 }
 
-                if (block && "CLASS_0".equals(special) && !dup && c.smsNotifyClass0) {
-                    notifyClass0(c, param.thisObject, "IMS", sms);
+                if (block && special != null && !dup && shouldNotifySms(special, c)) {
+                    notifySmsAlert(c, param.thisObject, special, "IMS", sms);
                 }
 
                 if (block || (c.smsNack && dup)) {
@@ -292,12 +298,19 @@ public class Hook implements IXposedHookLoadPackage {
                     if (!c.smsBlockWapPush) {
                         return;
                     }
-                    int len = param.args.length > 0 && param.args[0] instanceof byte[]
-                        ? ((byte[]) param.args[0]).length
-                        : 0;
-                    String msg = "[SmsAlert] type=WAP_PUSH_DISPATCH blocked=true pduLen=" + len;
+                    byte[] pdu = param.args.length > 0 && param.args[0] instanceof byte[]
+                        ? (byte[]) param.args[0]
+                        : null;
+                    int len = pdu != null ? pdu.length : 0;
+                    String addr = param.args.length > 3 && param.args[3] instanceof String
+                        ? (String) param.args[3]
+                        : null;
+                    String msg = "[SmsAlert] type=WAP_PUSH_DISPATCH blocked=true from=" + addr + " pduLen=" + len;
                     XposedBridge.log(msg);
                     writeLog(c, msg);
+                    if (c.alertNotify) {
+                        notifyWapDispatch(c, param.thisObject, addr, pdu);
+                    }
                     param.setResult(RESULT_GENERIC_ERROR);
                 }
             });
@@ -345,7 +358,7 @@ public class Hook implements IXposedHookLoadPackage {
                         }
 
                         if (c.netBlock2g && is2g(tech) && !callBusy(phone)) {
-                            enforceNo2g(c, phone, cl);
+                            enforceNo2g(c, phone, tech, cl);
                         }
                     } catch (Throwable t) {
                         writeLog(cfg, "pollResult err=" + t.getMessage());
@@ -386,7 +399,7 @@ public class Hook implements IXposedHookLoadPackage {
                         }
 
                         if (c.netBlock2g && (is2g(nv) || is2g(nd)) && !callBusy(phone)) {
-                            enforceNo2g(c, phone, cl);
+                            enforceNo2g(c, phone, is2g(nv) ? nv : nd, cl);
                         }
                     } catch (Throwable t) {
                         writeLog(cfg, "pollDone err=" + t.getMessage());
@@ -612,6 +625,7 @@ public class Hook implements IXposedHookLoadPackage {
                     b.putString("gps.lpp_profile", "0");
                     b.putString("gps.a_glonass_pos_protocol_select", "0");
                     b.putBoolean("gps.persist_lpp_mode_bool", false);
+                    b.putBoolean("nullstate.alert_notify", c.alertNotify);
                 }
 
                 if (c.imsBlockUce) {
@@ -651,7 +665,11 @@ public class Hook implements IXposedHookLoadPackage {
                     if (!c.imsBlockUce) {
                         return;
                     }
-                    writeLog(c, "uce blocked=" + param.method.getName());
+                    String method = param.method.getName();
+                    writeLog(c, "uce blocked=" + method);
+                    if (c.alertNotify) {
+                        notifyUceBlocked(c, param.thisObject, "UCE", method);
+                    }
                     param.setResult(null);
                 }
             };
@@ -669,7 +687,11 @@ public class Hook implements IXposedHookLoadPackage {
                     if (!c.imsBlockUce) {
                         return;
                     }
-                    writeLog(c, "publish blocked=" + param.method.getName());
+                    String method = param.method.getName();
+                    writeLog(c, "publish blocked=" + method);
+                    if (c.alertNotify) {
+                        notifyUceBlocked(c, param.thisObject, "IMS_PUBLISH", method);
+                    }
                     param.setResult(null);
                 }
             };
@@ -708,7 +730,11 @@ public class Hook implements IXposedHookLoadPackage {
                         authType = (Integer) param.args[1];
                     }
                     if (appType != APPTYPE_ISIM && (authType == AUTHTYPE_EAP_SIM || authType == AUTHTYPE_EAP_AKA)) {
-                        writeLog(c, "eap_sim blocked app=" + appType + " auth=" + authType);
+                        int uid = Binder.getCallingUid();
+                        writeLog(c, "eap_sim blocked app=" + appType + " auth=" + authType + " uid=" + uid);
+                        if (c.alertNotify) {
+                            notifyEapBlocked(c, param.thisObject, appType, authType, uid);
+                        }
                         param.setResult(null);
                     }
                 }
@@ -729,6 +755,9 @@ public class Hook implements IXposedHookLoadPackage {
                             suplBlockedFlag = "0".equals(b.getString("gps.supl_mode"))
                                 && "".equals(b.getString("gps.supl_host"));
                         }
+                        if (b.containsKey("nullstate.alert_notify")) {
+                            alertNotifyFlag = b.getBoolean("nullstate.alert_notify", true);
+                        }
                     }
                 }
             };
@@ -745,6 +774,10 @@ public class Hook implements IXposedHookLoadPackage {
                         return;
                     }
                     XposedBridge.log("[GnssAlert] blocked MT-LR NI notification");
+                    if (isAlertNotify()) {
+                        Object notifObj = param.args.length > 0 ? param.args[0] : null;
+                        notifyNiBlocked(param.thisObject, notifObj);
+                    }
                     param.setResult(null);
                 }
             });
@@ -801,6 +834,17 @@ public class Hook implements IXposedHookLoadPackage {
         return readCfg().netBlockSupl || suplBlockedFlag;
     }
 
+    private static boolean isAlertNotify() {
+        return readCfg().alertNotify && alertNotifyFlag;
+    }
+
+    private static boolean shouldNotifySms(String type, Cfg c) {
+        if ("CLASS_0".equals(type)) {
+            return c.smsNotifyClass0;
+        }
+        return c.alertNotify;
+    }
+
     private synchronized Handler handler() {
         if (mainHandler == null) {
             mainHandler = new Handler(Looper.getMainLooper());
@@ -808,7 +852,7 @@ public class Hook implements IXposedHookLoadPackage {
         return mainHandler;
     }
 
-    private synchronized void enforceNo2g(Cfg c, Object phone, ClassLoader cl) {
+    private synchronized void enforceNo2g(Cfg c, Object phone, int tech, ClassLoader cl) {
         int sim = phoneId(phone);
         if (Boolean.TRUE.equals(bouncing.get(sim))) {
             return;
@@ -827,8 +871,11 @@ public class Hook implements IXposedHookLoadPackage {
             return;
         }
         last2gStrip.put(sim, now);
-        writeLog(c, "enforce_no2g sim=" + sim + " raf=" + cur + "->" + next);
+        writeLog(c, "enforce_no2g sim=" + sim + " tech=" + tech + " raf=" + cur + "->" + next);
         setNetMode(c, getRil(phone), phone, next, modeFromRaf(cl, next), "no2g");
+        if (c.alertNotify) {
+            notify2gBlocked(c, phone, sim, tech, cur, next);
+        }
     }
 
     private synchronized void bounce(Cfg c, int sim, Object ril, Object phone, ClassLoader cl) {
@@ -926,30 +973,12 @@ public class Hook implements IXposedHookLoadPackage {
         }
     }
 
-    private void notifyClass0(Cfg c, Object handlerObj, String path, SmsMessage sms) {
+    private void postDetailNotif(Cfg c, Context ctx, String title, String summary, String detail) {
+        if (ctx == null) {
+            return;
+        }
         long token = Binder.clearCallingIdentity();
         try {
-            Object phone = null;
-            try {
-                phone = XposedHelpers.getObjectField(handlerObj, "mPhone");
-            } catch (Throwable ignored) {
-            }
-
-            Context ctx = null;
-            try {
-                ctx = (Context) XposedHelpers.getObjectField(handlerObj, "mContext");
-            } catch (Throwable ignored) {
-            }
-            if (ctx == null && phone != null) {
-                try {
-                    ctx = (Context) XposedHelpers.callMethod(phone, "getContext");
-                } catch (Throwable ignored) {
-                }
-            }
-            if (ctx == null) {
-                return;
-            }
-
             NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm == null) {
                 return;
@@ -962,6 +991,40 @@ public class Hook implements IXposedHookLoadPackage {
                     NotificationManager.IMPORTANCE_HIGH
                 );
                 nm.createNotificationChannel(ch);
+            }
+
+            Notification.Builder b = Build.VERSION.SDK_INT >= 26
+                ? new Notification.Builder(ctx, NOTIF_CHANNEL)
+                : new Notification.Builder(ctx);
+
+            Notification n = b
+                .setSmallIcon(android.R.drawable.stat_notify_error)
+                .setContentTitle(title)
+                .setContentText(summary)
+                .setStyle(new Notification.BigTextStyle().bigText(detail))
+                .setWhen(System.currentTimeMillis())
+                .setShowWhen(true)
+                .setAutoCancel(true)
+                .build();
+
+            int id = (int) (System.nanoTime() & 0x7fffffff);
+            nm.notify(id, n);
+        } catch (Throwable t) {
+            writeLog(c, "detailNotif err=" + t.getMessage());
+        } finally {
+            Binder.restoreCallingIdentity(token);
+        }
+    }
+
+    private void notifySmsAlert(Cfg c, Object handlerObj, String type, String path, SmsMessage sms) {
+        try {
+            Object phone = fieldObj(handlerObj, "mPhone");
+            Context ctx = ctxFromField(handlerObj, "mContext");
+            if (ctx == null) {
+                ctx = ctxFromPhone(phone);
+            }
+            if (ctx == null) {
+                ctx = phoneCtx;
             }
 
             int sim = phoneId(phone);
@@ -981,40 +1044,174 @@ public class Hook implements IXposedHookLoadPackage {
             byte[] pdu = sms.getPdu();
             int pduLen = pdu != null ? pdu.length : 0;
             long ts = sms.getTimestampMillis();
-            String timeStr = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
-                .format(new Date(ts > 0 ? ts : System.currentTimeMillis()));
+            String timeStr = formatTime(ts > 0 ? ts : System.currentTimeMillis());
 
-            String title = "Class 0 Blocked (SIM " + (sim + 1) + ")";
-            String summary = body.isEmpty() ? ("From " + from) : (from + ": " + body);
-            String detail = "From: " + from
-                + "\nSMSC: " + smsc
-                + "\nPath: " + path
-                + "\nTime: " + timeStr
-                + "\nPID: 0x" + Integer.toHexString(sms.getProtocolIdentifier())
-                + " | Port: " + port
-                + " | PDU: " + pduLen + "B"
-                + "\nBody: " + (body.isEmpty() ? "<empty>" : body);
+            String title = type + " Blocked (SIM " + (sim + 1) + ")";
+            String summary = body.isEmpty() ? ("From " + from + " (" + path + ")") : (from + ": " + body);
+            StringBuilder detail = new StringBuilder();
+            detail.append("Type: ").append(type)
+                .append("\nFrom: ").append(from)
+                .append("\nSMSC: ").append(smsc)
+                .append("\nPath: ").append(path)
+                .append("\nTime: ").append(timeStr)
+                .append("\nPID: 0x").append(Integer.toHexString(sms.getProtocolIdentifier()))
+                .append(" | Class: ").append(sms.getMessageClass())
+                .append(" | Port: ").append(port)
+                .append(" | PDU: ").append(pduLen).append("B");
+            if (!body.isEmpty()) {
+                detail.append("\nBody: ").append(body);
+            } else {
+                detail.append("\nHex: ").append(hexHead(pdu, 32));
+            }
 
-            Notification.Builder b = Build.VERSION.SDK_INT >= 26
-                ? new Notification.Builder(ctx, NOTIF_CHANNEL)
-                : new Notification.Builder(ctx);
-
-            Notification n = b
-                .setSmallIcon(android.R.drawable.stat_notify_error)
-                .setContentTitle(title)
-                .setContentText(summary)
-                .setStyle(new Notification.BigTextStyle().bigText(detail))
-                .setWhen(System.currentTimeMillis())
-                .setShowWhen(true)
-                .setAutoCancel(true)
-                .build();
-
-            int id = (int) (System.nanoTime() & 0x7fffffff);
-            nm.notify(id, n);
+            postDetailNotif(c, ctx, title, summary, detail.toString());
         } catch (Throwable t) {
-            writeLog(c, "notifyClass0 err=" + t.getMessage());
-        } finally {
-            Binder.restoreCallingIdentity(token);
+            writeLog(c, "notifySmsAlert err=" + t.getMessage());
+        }
+    }
+
+    private void notifyWapDispatch(Cfg c, Object wapObj, String addr, byte[] pdu) {
+        try {
+            Context ctx = ctxFromField(wapObj, "mContext");
+            if (ctx == null) {
+                ctx = phoneCtx;
+            }
+            String from = (addr != null && !addr.isEmpty()) ? addr : "unknown";
+            int len = pdu != null ? pdu.length : 0;
+            String title = "WAP_PUSH Blocked";
+            String summary = "From " + from + " (" + len + "B)";
+            String detail = "Type: WAP_PUSH_DISPATCH"
+                + "\nFrom: " + from
+                + "\nTime: " + formatTime(System.currentTimeMillis())
+                + "\nPDU: " + len + "B"
+                + "\nHex: " + hexHead(pdu, 32);
+            postDetailNotif(c, ctx, title, summary, detail);
+        } catch (Throwable t) {
+            writeLog(c, "notifyWap err=" + t.getMessage());
+        }
+    }
+
+    private void notify2gBlocked(Cfg c, Object phone, int sim, int tech, int curRaf, int nextRaf) {
+        try {
+            Context ctx = ctxFromPhone(phone);
+            if (ctx == null) {
+                ctx = phoneCtx;
+            }
+            String tn = techName(tech);
+            String title = "2G Downgrade Blocked (SIM " + (sim + 1) + ")";
+            String summary = "Rejected " + tn + " fallback";
+            String detail = "Type: 2G_DOWNGRADE"
+                + "\nSIM: " + (sim + 1)
+                + "\nDetected: " + tn + " (" + tech + ")"
+                + "\nRAF: 0x" + Integer.toHexString(curRaf) + " -> 0x" + Integer.toHexString(nextRaf)
+                + "\nTime: " + formatTime(System.currentTimeMillis());
+            postDetailNotif(c, ctx, title, summary, detail);
+        } catch (Throwable t) {
+            writeLog(c, "notify2g err=" + t.getMessage());
+        }
+    }
+
+    private void notifyEapBlocked(Cfg c, Object pimObj, int appType, int authType, int uid) {
+        try {
+            long now = System.currentTimeMillis();
+            Long prev = lastEapNotif.get(authType);
+            if (prev != null && (now - prev) < 5000L) {
+                return;
+            }
+            lastEapNotif.put(authType, now);
+
+            Context ctx = ctxFromField(pimObj, "mApp");
+            if (ctx == null) {
+                ctx = phoneCtx;
+            }
+            String kind = authType == AUTHTYPE_EAP_SIM ? "EAP-SIM" : "EAP-AKA";
+            String title = kind + " Auth Blocked";
+            String summary = "Denied SIM auth for UID " + uid;
+            String detail = "Type: EAP_SIM_AUTH"
+                + "\nAuth: " + kind + " (" + authType + ")"
+                + "\nAppType: " + appType
+                + "\nCaller UID: " + uid
+                + "\nTime: " + formatTime(now);
+            postDetailNotif(c, ctx, title, summary, detail);
+        } catch (Throwable t) {
+            writeLog(c, "notifyEap err=" + t.getMessage());
+        }
+    }
+
+    private void notifyUceBlocked(Cfg c, Object obj, String kind, String method) {
+        try {
+            long now = System.currentTimeMillis();
+            String key = kind + ":" + method;
+            Long prev = lastUceNotif.get(key);
+            if (prev != null && (now - prev) < 60000L) {
+                return;
+            }
+            lastUceNotif.put(key, now);
+
+            Context ctx = ctxFromField(obj, "mContext");
+            if (ctx == null) {
+                ctx = phoneCtx;
+            }
+            String title = kind + " Probe Blocked";
+            String summary = "Blocked " + method;
+            String detail = "Type: " + kind
+                + "\nMethod: " + method
+                + "\nTime: " + formatTime(now);
+            postDetailNotif(c, ctx, title, summary, detail);
+        } catch (Throwable t) {
+            writeLog(c, "notifyUce err=" + t.getMessage());
+        }
+    }
+
+    private void notifyNiBlocked(Object handlerObj, Object niObj) {
+        try {
+            Context ctx = ctxFromField(handlerObj, "mContext");
+            int niType = -1;
+            String req = null;
+            String txt = null;
+            boolean needNotify = false;
+            boolean needVerify = false;
+            boolean privacyOverride = false;
+
+            if (niObj != null) {
+                try {
+                    niType = XposedHelpers.getIntField(niObj, "niType");
+                } catch (Throwable ignored) {
+                }
+                Object r = fieldObj(niObj, "requestorId");
+                if (r instanceof String) {
+                    req = (String) r;
+                }
+                Object t = fieldObj(niObj, "text");
+                if (t instanceof String) {
+                    txt = (String) t;
+                }
+                try {
+                    needNotify = XposedHelpers.getBooleanField(niObj, "needNotify");
+                } catch (Throwable ignored) {
+                }
+                try {
+                    needVerify = XposedHelpers.getBooleanField(niObj, "needVerify");
+                } catch (Throwable ignored) {
+                }
+                try {
+                    privacyOverride = XposedHelpers.getBooleanField(niObj, "privacyOverride");
+                } catch (Throwable ignored) {
+                }
+            }
+
+            String reqStr = (req != null && !req.isEmpty()) ? req : "unknown";
+            String txtStr = (txt != null && !txt.isEmpty()) ? txt : "<none>";
+            String title = "MT-LR Location Blocked";
+            String summary = "Requestor: " + reqStr + " (" + niTypeName(niType) + ")";
+            String detail = "Type: GNSS_MT_LR"
+                + "\nNI Type: " + niTypeName(niType) + " (" + niType + ")"
+                + "\nRequestor: " + reqStr
+                + "\nText: " + txtStr
+                + "\nFlags: notify=" + needNotify + " verify=" + needVerify + " override=" + privacyOverride
+                + "\nTime: " + formatTime(System.currentTimeMillis());
+            postDetailNotif(null, ctx, title, summary, detail);
+        } catch (Throwable ignored) {
         }
     }
 
@@ -1034,7 +1231,7 @@ public class Hook implements IXposedHookLoadPackage {
         }
         long token = Binder.clearCallingIdentity();
         try {
-            Context ctx = (Context) XposedHelpers.callMethod(phone, "getContext");
+            Context ctx = ctxFromPhone(phone);
             if (ctx == null) {
                 return;
             }
@@ -1129,6 +1326,7 @@ public class Hook implements IXposedHookLoadPackage {
                 next.smsBlockWapPush = boolProp(p, "sms.block_wap_push", true);
                 next.smsBlockData = boolProp(p, "sms.block_data", true);
                 next.smsNotifyClass0 = boolProp(p, "sms.notify_class0", true);
+                next.alertNotify = boolProp(p, "alert.notify", true);
                 next.callNullstate = boolProp(p, "call.nullstate", false);
                 next.callVolteNullstate = boolProp(p, "call.volte_nullstate", false);
                 next.callNotify = boolProp(p, "call.notify", true);
@@ -1405,6 +1603,99 @@ public class Hook implements IXposedHookLoadPackage {
         } catch (Throwable ignored) {
         }
         return phone;
+    }
+
+    private static Object fieldObj(Object obj, String name) {
+        if (obj == null) {
+            return null;
+        }
+        try {
+            return XposedHelpers.getObjectField(obj, name);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static Context ctxFromField(Object obj, String name) {
+        Object v = fieldObj(obj, name);
+        if (v instanceof Context) {
+            Context c = (Context) v;
+            cachePhoneCtx(c);
+            return c;
+        }
+        return null;
+    }
+
+    private static Context ctxFromPhone(Object phone) {
+        if (phone == null) {
+            return null;
+        }
+        try {
+            Object v = XposedHelpers.callMethod(phone, "getContext");
+            if (v instanceof Context) {
+                Context c = (Context) v;
+                cachePhoneCtx(c);
+                return c;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static void cachePhoneCtx(Context ctx) {
+        if (ctx != null && phoneCtx == null) {
+            Context app = ctx.getApplicationContext();
+            phoneCtx = app != null ? app : ctx;
+        }
+    }
+
+    private static String formatTime(long ms) {
+        return new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(new Date(ms));
+    }
+
+    private static String hexHead(byte[] data, int max) {
+        if (data == null || data.length == 0) {
+            return "<none>";
+        }
+        int n = Math.min(data.length, max);
+        char[] hex = "0123456789ABCDEF".toCharArray();
+        StringBuilder sb = new StringBuilder(n * 2 + 3);
+        for (int i = 0; i < n; i++) {
+            int v = data[i] & 0xff;
+            sb.append(hex[v >>> 4]).append(hex[v & 0x0f]);
+        }
+        if (data.length > n) {
+            sb.append("...");
+        }
+        return sb.toString();
+    }
+
+    private static String techName(int tech) {
+        switch (tech) {
+            case 1:
+                return "GPRS";
+            case 2:
+                return "EDGE";
+            case 16:
+                return "GSM";
+            default:
+                return "TECH_" + tech;
+        }
+    }
+
+    private static String niTypeName(int type) {
+        switch (type) {
+            case 1:
+                return "VOICE";
+            case 2:
+                return "UMTS_SUPL";
+            case 3:
+                return "UMTS_CTRL_PLANE";
+            case 4:
+                return "EMERGENCY_SUPL";
+            default:
+                return "UNKNOWN";
+        }
     }
 
     private static boolean is2g(int tech) {
