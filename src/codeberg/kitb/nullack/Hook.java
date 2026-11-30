@@ -125,7 +125,7 @@ public class Hook implements IXposedHookLoadPackage {
         boolean smsDropAll = false;
         boolean smsBlockSpecial = true;
         boolean smsBlockWapPush = true;
-        boolean smsBlockData = true;
+        boolean smsBlockData = false;
         boolean smsBlockCb = false;
         boolean smsNotifyClass0 = true;
         boolean alertNotify = true;
