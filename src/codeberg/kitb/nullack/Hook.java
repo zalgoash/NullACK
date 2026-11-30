@@ -6,6 +6,7 @@ import android.app.NotificationManager;
 import android.content.Context;
 import android.os.Binder;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Message;
@@ -45,7 +46,8 @@ public class Hook implements IXposedHookLoadPackage {
             + "sms.drop_all=false\n"
             + "sms.block_special=true\n"
             + "sms.block_wap_push=true\n"
-            + "sms.block_data=true\n"
+            + "sms.block_data=false\n"
+            + "sms.block_cb=false\n"
             + "sms.notify_class0=true\n"
             + "alert.notify=true\n"
             + "call.nullstate=false\n"
@@ -56,7 +58,13 @@ public class Hook implements IXposedHookLoadPackage {
             + "net.block_2g=false\n"
             + "net.block_supl=false\n"
             + "net.block_eap_sim=false\n"
+            + "net.block_pdn_supl=false\n"
+            + "net.block_pdn_xcap=false\n"
+            + "net.block_pdn_fota=false\n"
+            + "net.block_pdn_cbs=false\n"
             + "ims.block_uce=false\n"
+            + "ims.block_ut=false\n"
+            + "ims.block_ussd=false\n"
             + "debug.log=false\n";
 
     private static final int RESULT_HANDLED = 1;
@@ -69,6 +77,16 @@ public class Hook implements IXposedHookLoadPackage {
     private static final int APPTYPE_ISIM = 5;
     private static final int AUTHTYPE_EAP_SIM = 128;
     private static final int AUTHTYPE_EAP_AKA = 129;
+    private static final int APN_TYPE_DEFAULT = 17;
+    private static final int APN_TYPE_SUPL = 4;
+    private static final int APN_TYPE_FOTA = 32;
+    private static final int APN_TYPE_IMS = 64;
+    private static final int APN_TYPE_CBS = 128;
+    private static final int APN_TYPE_XCAP = 2048;
+    private static final int DATA_ERR_UNSUPPORTED = 1;
+    private static final int IMS_CODE_USER_DECLINE = 504;
+    private static final int IMS_CODE_UT_NOT_SUPPORTED = 801;
+    private static final int USSD_MODE_REQUEST = 1;
 
     private static final Object CFG_LOCK = new Object();
     private static volatile Cfg cfg = new Cfg();
@@ -94,6 +112,9 @@ public class Hook implements IXposedHookLoadPackage {
     private final Map<Integer, Long> last2gStrip = new ConcurrentHashMap<>();
     private final Map<Integer, Long> lastEapNotif = new ConcurrentHashMap<>();
     private final Map<String, Long> lastUceNotif = new ConcurrentHashMap<>();
+    private final Map<String, Long> lastPdnNotif = new ConcurrentHashMap<>();
+    private final Map<String, Long> lastUtNotif = new ConcurrentHashMap<>();
+    private final Map<Integer, Long> lastCbNotif = new ConcurrentHashMap<>();
     private final Map<Integer, Boolean> bouncing = new ConcurrentHashMap<>();
     private final Map<Integer, Integer> origRafMap = new ConcurrentHashMap<>();
     private final Map<Integer, Integer> notifIds = new ConcurrentHashMap<>();
@@ -105,6 +126,7 @@ public class Hook implements IXposedHookLoadPackage {
         boolean smsBlockSpecial = true;
         boolean smsBlockWapPush = true;
         boolean smsBlockData = true;
+        boolean smsBlockCb = false;
         boolean smsNotifyClass0 = true;
         boolean alertNotify = true;
         boolean callNullstate = false;
@@ -115,7 +137,13 @@ public class Hook implements IXposedHookLoadPackage {
         boolean netBlock2g = false;
         boolean netBlockSupl = false;
         boolean netBlockEapSim = false;
+        boolean netBlockPdnSupl = false;
+        boolean netBlockPdnXcap = false;
+        boolean netBlockPdnFota = false;
+        boolean netBlockPdnCbs = false;
         boolean imsBlockUce = false;
+        boolean imsBlockUt = false;
+        boolean imsBlockUssd = false;
         boolean debugLog = false;
     }
 
@@ -141,6 +169,9 @@ public class Hook implements IXposedHookLoadPackage {
         hookBlock2g(cl);
         hookCarrierConfig(cl);
         hookPrivacy(cl);
+        hookDataPdn(cl);
+        hookImsUtUssd(cl);
+        hookCellBroadcast(cl);
     }
 
     private void hookSms(ClassLoader cl) {
@@ -742,6 +773,243 @@ public class Hook implements IXposedHookLoadPackage {
         }
     }
 
+    private void hookDataPdn(ClassLoader cl) {
+        Class<?> dsm = XposedHelpers.findClassIfExists("com.android.internal.telephony.data.DataServiceManager", cl);
+        if (dsm == null) {
+            dsm = XposedHelpers.findClassIfExists("com.android.internal.telephony.dataconnection.DataServiceManager", cl);
+        }
+        if (dsm == null) {
+            return;
+        }
+
+        XposedBridge.hookAllMethods(dsm, "setupDataCall", new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                Cfg c = readCfg();
+                int mask = pdnBlockMask(c);
+                if (mask == 0 || param.args == null) {
+                    return;
+                }
+
+                Object dp = findArgByClassSuffix(param.args, "DataProfile");
+                if (dp == null) {
+                    return;
+                }
+
+                int types = dataProfileTypes(dp);
+                if (types == 0 || (types & (APN_TYPE_DEFAULT | APN_TYPE_IMS)) != 0) {
+                    return;
+                }
+
+                int hit = types & mask;
+                if (hit == 0) {
+                    return;
+                }
+
+                Object phone = fieldObj(param.thisObject, "mPhone");
+                int sim = phoneId(phone);
+                String kind = pdnTypeNames(hit);
+                String apn = dataProfileApn(dp);
+                writeLog(c, "pdn blocked sim=" + sim + " type=" + kind + " apn=" + apn + " mask=0x" + Integer.toHexString(types));
+                if (c.alertNotify) {
+                    notifyPdnBlocked(c, phone, sim, kind, apn, types);
+                }
+
+                Message cb = findMessageArg(param.args);
+                failDataSetup(param.thisObject, cb);
+                param.setResult(null);
+            }
+        });
+    }
+
+    private void hookImsUtUssd(ClassLoader cl) {
+        Class<?> imsUt = XposedHelpers.findClassIfExists("com.android.ims.ImsUt", cl);
+        if (imsUt != null) {
+            XC_MethodHook utHook = new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    Cfg c = readCfg();
+                    if (!c.imsBlockUt) {
+                        return;
+                    }
+                    String method = param.method.getName();
+                    writeLog(c, "ims_ut blocked=" + method);
+                    if (c.alertNotify) {
+                        notifyUtBlocked(c, param.thisObject, "IMS_UT", method, null);
+                    }
+                    Message cb = findMessageArg(param.args);
+                    failUtMsg(param.thisObject, cb, cl);
+                    param.setResult(null);
+                }
+            };
+            String[] utMethods = {
+                "queryCallForward",
+                "updateCallForward",
+                "queryCallBarring",
+                "queryCallBarringForServiceClass",
+                "updateCallBarring",
+                "updateCallBarringForServiceClass",
+                "queryCallWaiting",
+                "updateCallWaiting",
+                "queryCLIR",
+                "updateCLIR",
+                "queryCLIP",
+                "updateCLIP",
+                "queryCOLR",
+                "updateCOLR",
+                "queryCOLP",
+                "updateCOLP",
+                "transact"
+            };
+            for (String m : utMethods) {
+                XposedBridge.hookAllMethods(imsUt, m, utHook);
+            }
+        }
+
+        Class<?> mmListener = XposedHelpers.findClassIfExists(
+            "com.android.internal.telephony.imsphone.ImsPhoneCallTracker$MmTelFeatureListener",
+            cl
+        );
+        if (mmListener != null) {
+            XposedBridge.hookAllMethods(mmListener, "processIncomingCall", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    Cfg c = readCfg();
+                    if (!c.imsBlockUssd || param.args == null) {
+                        return;
+                    }
+                    Bundle extras = findBundleArg(param.args);
+                    if (!isUssdExtras(extras, cl)) {
+                        return;
+                    }
+                    Object session = param.args.length > 0 ? param.args[0] : null;
+                    rejectImsSession(session);
+                    Object tracker = fieldObj(param.thisObject, "this$0");
+                    Object phone = fieldObj(tracker, "mPhone");
+                    int sim = phoneId(phone);
+                    writeLog(c, "ims_ussd blocked sim=" + sim + " path=SIP");
+                    if (c.alertNotify) {
+                        notifyUssdBlocked(c, phone, sim, "IMS_SIP", -1, null);
+                    }
+                    param.setResult(null);
+                }
+            });
+        }
+
+        XC_MethodHook ussdHook = new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                Cfg c = readCfg();
+                if (!c.imsBlockUssd) {
+                    return;
+                }
+                int mode = param.args != null && param.args.length > 0 && param.args[0] instanceof Integer
+                    ? (Integer) param.args[0]
+                    : -1;
+                String text = param.args != null && param.args.length > 1 && param.args[1] instanceof String
+                    ? (String) param.args[1]
+                    : null;
+                int sim = phoneId(param.thisObject);
+                String path = param.thisObject.getClass().getSimpleName();
+                writeLog(c, "ussd blocked sim=" + sim + " path=" + path + " mode=" + mode);
+                if (mode == USSD_MODE_REQUEST) {
+                    cancelIncomingUssd(param.thisObject);
+                }
+                if (c.alertNotify) {
+                    notifyUssdBlocked(c, param.thisObject, sim, path, mode, text);
+                }
+                param.setResult(null);
+            }
+        };
+
+        Class<?> imsPhone = XposedHelpers.findClassIfExists("com.android.internal.telephony.imsphone.ImsPhone", cl);
+        if (imsPhone != null) {
+            XposedBridge.hookAllMethods(imsPhone, "onIncomingUSSD", ussdHook);
+        }
+
+        Class<?> gsmPhone = XposedHelpers.findClassIfExists("com.android.internal.telephony.GsmCdmaPhone", cl);
+        if (gsmPhone != null) {
+            XposedBridge.hookAllMethods(gsmPhone, "onIncomingUSSD", ussdHook);
+        }
+    }
+
+    private void hookCellBroadcast(ClassLoader cl) {
+        Class<?> cbMgr = XposedHelpers.findClassIfExists("com.android.internal.telephony.CellBroadcastServiceManager", cl);
+        if (cbMgr != null) {
+            XC_MethodHook cbHook = new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    Cfg c = readCfg();
+                    if (!c.smsBlockCb) {
+                        return;
+                    }
+                    Object phone = fieldObj(param.thisObject, "mPhone");
+                    int sim = phoneId(phone);
+                    byte[] pdu = param.args != null && param.args.length > 0 ? cbPduFromMsg(param.args[0]) : null;
+                    int msgId = cbMsgId(pdu);
+                    int serial = cbSerial(pdu);
+                    int dcs = cbDcs(pdu);
+                    int len = pdu != null ? pdu.length : 0;
+                    String method = param.method.getName();
+                    String msg = "[CbAlert] method=" + method
+                        + " sim=" + sim
+                        + " msgId=" + msgId
+                        + " serial=0x" + Integer.toHexString(serial)
+                        + " dcs=0x" + Integer.toHexString(dcs)
+                        + " pduLen=" + len;
+                    XposedBridge.log(msg);
+                    writeLog(c, msg);
+                    if (c.alertNotify) {
+                        notifyCbBlocked(c, param.thisObject, phone, sim, method, msgId, serial, dcs, pdu);
+                    }
+                    param.setResult(null);
+                }
+            };
+            XposedBridge.hookAllMethods(cbMgr, "sendGsmMessageToHandler", cbHook);
+            XposedBridge.hookAllMethods(cbMgr, "sendMessageToHandler", cbHook);
+            XposedBridge.hookAllMethods(cbMgr, "sendCdmaMessageToHandler", cbHook);
+            XposedBridge.hookAllMethods(cbMgr, "sendCdmaScpMessageToHandler", cbHook);
+        }
+
+        Class<?> legacyCb = XposedHelpers.findClassIfExists("com.android.internal.telephony.gsm.GsmCellBroadcastHandler", cl);
+        if (legacyCb != null) {
+            XposedBridge.hookAllMethods(legacyCb, "handleSmsMessage", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    Cfg c = readCfg();
+                    if (!c.smsBlockCb) {
+                        return;
+                    }
+                    Object phone = fieldObj(param.thisObject, "mPhone");
+                    int sim = phoneId(phone);
+                    byte[] pdu = param.args != null && param.args.length > 0 ? cbPduFromMsg(param.args[0]) : null;
+                    int msgId = cbMsgId(pdu);
+                    int serial = cbSerial(pdu);
+                    int dcs = cbDcs(pdu);
+                    String msg = "[CbAlert] method=legacy sim=" + sim + " msgId=" + msgId + " pduLen=" + (pdu != null ? pdu.length : 0);
+                    XposedBridge.log(msg);
+                    writeLog(c, msg);
+                    if (c.alertNotify) {
+                        notifyCbBlocked(c, param.thisObject, phone, sim, "LEGACY_CB", msgId, serial, dcs, pdu);
+                    }
+                    param.setResult(false);
+                }
+            });
+        }
+
+        Class<?> ril = XposedHelpers.findClassIfExists("com.android.internal.telephony.RIL", cl);
+        if (ril != null) {
+            XposedBridge.hookAllMethods(ril, "setGsmBroadcastActivation", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (readCfg().smsBlockCb && param.args != null && param.args.length > 0 && Boolean.TRUE.equals(param.args[0])) {
+                        param.args[0] = false;
+                    }
+                }
+            });
+        }
+    }
+
     private void hookSystemGnss(ClassLoader cl) {
         Class<?> ccm = XposedHelpers.findClassIfExists("android.telephony.CarrierConfigManager", cl);
         if (ccm != null) {
@@ -1163,6 +1431,131 @@ public class Hook implements IXposedHookLoadPackage {
         }
     }
 
+    private void notifyPdnBlocked(Cfg c, Object phone, int sim, String kind, String apn, int types) {
+        try {
+            long now = System.currentTimeMillis();
+            String key = sim + ":" + kind + ":" + apn;
+            Long prev = lastPdnNotif.get(key);
+            if (prev != null && (now - prev) < 15000L) {
+                return;
+            }
+            lastPdnNotif.put(key, now);
+
+            Context ctx = ctxFromPhone(phone);
+            if (ctx == null) {
+                ctx = phoneCtx;
+            }
+            String title = "PDN Blocked (SIM " + (sim + 1) + ")";
+            String summary = "Denied " + kind + " (" + apn + ")";
+            String detail = "Type: DATA_PDN"
+                + "\nSIM: " + (sim + 1)
+                + "\nPDN: " + kind
+                + "\nAPN: " + apn
+                + "\nMask: 0x" + Integer.toHexString(types)
+                + "\nTime: " + formatTime(now);
+            postDetailNotif(c, ctx, title, summary, detail);
+        } catch (Throwable t) {
+            writeLog(c, "notifyPdn err=" + t.getMessage());
+        }
+    }
+
+    private void notifyUtBlocked(Cfg c, Object obj, String kind, String method, String extra) {
+        try {
+            long now = System.currentTimeMillis();
+            String key = kind + ":" + method;
+            Long prev = lastUtNotif.get(key);
+            if (prev != null && (now - prev) < 10000L) {
+                return;
+            }
+            lastUtNotif.put(key, now);
+
+            Context ctx = ctxFromField(obj, "mContext");
+            if (ctx == null) {
+                ctx = phoneCtx;
+            }
+            String title = kind + " Blocked";
+            String summary = "Denied " + method;
+            StringBuilder detail = new StringBuilder();
+            detail.append("Type: ").append(kind)
+                .append("\nMethod: ").append(method)
+                .append("\nTime: ").append(formatTime(now));
+            if (extra != null && !extra.isEmpty()) {
+                detail.append("\nInfo: ").append(extra);
+            }
+            postDetailNotif(c, ctx, title, summary, detail.toString());
+        } catch (Throwable t) {
+            writeLog(c, "notifyUt err=" + t.getMessage());
+        }
+    }
+
+    private void notifyUssdBlocked(Cfg c, Object phone, int sim, String path, int mode, String text) {
+        try {
+            Context ctx = ctxFromPhone(defaultPhone(phone));
+            if (ctx == null) {
+                ctx = phoneCtx;
+            }
+            String title = "USSD Blocked (SIM " + (sim + 1) + ")";
+            String summary = (text != null && !text.isEmpty()) ? text : ("Dropped incoming USSD (" + path + ")");
+            StringBuilder detail = new StringBuilder();
+            detail.append("Type: INCOMING_USSD")
+                .append("\nSIM: ").append(sim + 1)
+                .append("\nPath: ").append(path)
+                .append("\nMode: ").append(mode)
+                .append("\nTime: ").append(formatTime(System.currentTimeMillis()));
+            if (text != null && !text.isEmpty()) {
+                detail.append("\nBody: ").append(text);
+            }
+            postDetailNotif(c, ctx, title, summary, detail.toString());
+        } catch (Throwable t) {
+            writeLog(c, "notifyUssd err=" + t.getMessage());
+        }
+    }
+
+    private void notifyCbBlocked(
+        Cfg c,
+        Object mgrObj,
+        Object phone,
+        int sim,
+        String method,
+        int msgId,
+        int serial,
+        int dcs,
+        byte[] pdu
+    ) {
+        try {
+            long now = System.currentTimeMillis();
+            int key = (sim << 16) | (msgId & 0xffff);
+            Long prev = lastCbNotif.get(key);
+            if (prev != null && (now - prev) < 5000L) {
+                return;
+            }
+            lastCbNotif.put(key, now);
+
+            Context ctx = ctxFromField(mgrObj, "mContext");
+            if (ctx == null) {
+                ctx = ctxFromPhone(phone);
+            }
+            if (ctx == null) {
+                ctx = phoneCtx;
+            }
+            int len = pdu != null ? pdu.length : 0;
+            String title = "CellBroadcast Blocked (SIM " + (sim + 1) + ")";
+            String summary = "Channel " + msgId + " (" + len + "B)";
+            String detail = "Type: CELL_BROADCAST"
+                + "\nSIM: " + (sim + 1)
+                + "\nPath: " + method
+                + "\nChannel: " + msgId
+                + "\nSerial: 0x" + Integer.toHexString(serial)
+                + " | DCS: 0x" + Integer.toHexString(dcs)
+                + "\nPDU: " + len + "B"
+                + "\nHex: " + hexHead(pdu, 32)
+                + "\nTime: " + formatTime(now);
+            postDetailNotif(c, ctx, title, summary, detail);
+        } catch (Throwable t) {
+            writeLog(c, "notifyCb err=" + t.getMessage());
+        }
+    }
+
     private void notifyNiBlocked(Object handlerObj, Object niObj) {
         try {
             Context ctx = ctxFromField(handlerObj, "mContext");
@@ -1325,6 +1718,7 @@ public class Hook implements IXposedHookLoadPackage {
                 next.smsBlockSpecial = boolProp(p, "sms.block_special", true);
                 next.smsBlockWapPush = boolProp(p, "sms.block_wap_push", true);
                 next.smsBlockData = boolProp(p, "sms.block_data", true);
+                next.smsBlockCb = boolProp(p, "sms.block_cb", false);
                 next.smsNotifyClass0 = boolProp(p, "sms.notify_class0", true);
                 next.alertNotify = boolProp(p, "alert.notify", true);
                 next.callNullstate = boolProp(p, "call.nullstate", false);
@@ -1335,7 +1729,13 @@ public class Hook implements IXposedHookLoadPackage {
                 next.netBlock2g = boolProp(p, "net.block_2g", false);
                 next.netBlockSupl = boolProp(p, "net.block_supl", false);
                 next.netBlockEapSim = boolProp(p, "net.block_eap_sim", false);
+                next.netBlockPdnSupl = boolProp(p, "net.block_pdn_supl", false);
+                next.netBlockPdnXcap = boolProp(p, "net.block_pdn_xcap", false);
+                next.netBlockPdnFota = boolProp(p, "net.block_pdn_fota", false);
+                next.netBlockPdnCbs = boolProp(p, "net.block_pdn_cbs", false);
                 next.imsBlockUce = boolProp(p, "ims.block_uce", false);
+                next.imsBlockUt = boolProp(p, "ims.block_ut", false);
+                next.imsBlockUssd = boolProp(p, "ims.block_ussd", false);
                 next.debugLog = boolProp(p, "debug.log", false);
 
                 cfg = next;
@@ -1408,6 +1808,264 @@ public class Hook implements IXposedHookLoadPackage {
         } catch (Throwable ignored) {
             return def;
         }
+    }
+
+    private static int pdnBlockMask(Cfg c) {
+        int m = 0;
+        if (c.netBlockPdnSupl) {
+            m |= APN_TYPE_SUPL;
+        }
+        if (c.netBlockPdnXcap) {
+            m |= APN_TYPE_XCAP;
+        }
+        if (c.netBlockPdnFota) {
+            m |= APN_TYPE_FOTA;
+        }
+        if (c.netBlockPdnCbs) {
+            m |= APN_TYPE_CBS;
+        }
+        return m;
+    }
+
+    private static String pdnTypeNames(int mask) {
+        StringBuilder sb = new StringBuilder();
+        if ((mask & APN_TYPE_SUPL) != 0) {
+            sb.append("SUPL");
+        }
+        if ((mask & APN_TYPE_XCAP) != 0) {
+            if (sb.length() > 0) {
+                sb.append(',');
+            }
+            sb.append("XCAP");
+        }
+        if ((mask & APN_TYPE_FOTA) != 0) {
+            if (sb.length() > 0) {
+                sb.append(',');
+            }
+            sb.append("FOTA");
+        }
+        if ((mask & APN_TYPE_CBS) != 0) {
+            if (sb.length() > 0) {
+                sb.append(',');
+            }
+            sb.append("CBS");
+        }
+        return sb.length() > 0 ? sb.toString() : "UNKNOWN";
+    }
+
+    private static Object findArgByClassSuffix(Object[] args, String suffix) {
+        if (args == null) {
+            return null;
+        }
+        for (Object a : args) {
+            if (a != null && a.getClass().getName().endsWith(suffix)) {
+                return a;
+            }
+        }
+        return null;
+    }
+
+    private static Message findMessageArg(Object[] args) {
+        if (args == null) {
+            return null;
+        }
+        for (int i = args.length - 1; i >= 0; i--) {
+            if (args[i] instanceof Message) {
+                return (Message) args[i];
+            }
+        }
+        return null;
+    }
+
+    private static Bundle findBundleArg(Object[] args) {
+        if (args == null) {
+            return null;
+        }
+        for (int i = args.length - 1; i >= 0; i--) {
+            if (args[i] instanceof Bundle) {
+                return (Bundle) args[i];
+            }
+        }
+        return null;
+    }
+
+    private static int dataProfileTypes(Object dp) {
+        if (dp == null) {
+            return 0;
+        }
+        try {
+            Object apn = XposedHelpers.callMethod(dp, "getApnSetting");
+            if (apn != null) {
+                return ((Number) XposedHelpers.callMethod(apn, "getApnTypeBitmask")).intValue();
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            return ((Number) XposedHelpers.callMethod(dp, "getSupportedApnTypesBitmask")).intValue();
+        } catch (Throwable ignored) {
+        }
+        return 0;
+    }
+
+    private static String dataProfileApn(Object dp) {
+        if (dp == null) {
+            return "unknown";
+        }
+        try {
+            Object apn = XposedHelpers.callMethod(dp, "getApnSetting");
+            if (apn != null) {
+                Object name = XposedHelpers.callMethod(apn, "getApnName");
+                if (name instanceof String && !((String) name).isEmpty()) {
+                    return (String) name;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            Object name = XposedHelpers.callMethod(dp, "getApn");
+            if (name instanceof String && !((String) name).isEmpty()) {
+                return (String) name;
+            }
+        } catch (Throwable ignored) {
+        }
+        return "unknown";
+    }
+
+    private static void failDataSetup(Object dsm, Message cb) {
+        if (cb == null) {
+            return;
+        }
+        try {
+            XposedHelpers.callMethod(
+                dsm,
+                "sendCompleteMessage",
+                new Class<?>[] { Message.class, int.class },
+                cb,
+                DATA_ERR_UNSUPPORTED
+            );
+            return;
+        } catch (Throwable ignored) {
+        }
+        try {
+            cb.arg1 = DATA_ERR_UNSUPPORTED;
+            cb.sendToTarget();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void failUtMsg(Object utObj, Message msg, ClassLoader cl) {
+        if (msg == null) {
+            return;
+        }
+        try {
+            Class<?> reasonCls = XposedHelpers.findClassIfExists("android.telephony.ims.ImsReasonInfo", cl);
+            if (reasonCls != null) {
+                Object reason = XposedHelpers.newInstance(reasonCls, IMS_CODE_UT_NOT_SUPPORTED, 0, "blocked");
+                XposedHelpers.callMethod(utObj, "sendFailureReport", msg, reason);
+                return;
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            Class<?> arCls = XposedHelpers.findClass("android.os.AsyncResult", cl);
+            XposedHelpers.callStaticMethod(arCls, "forMessage", msg, null, new UnsupportedOperationException("blocked"));
+            msg.sendToTarget();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static boolean isUssdExtras(Bundle b, ClassLoader cl) {
+        if (b == null) {
+            return false;
+        }
+        if (b.getBoolean("android:ussd", false)) {
+            return true;
+        }
+        try {
+            Class<?> mmtel = XposedHelpers.findClassIfExists("android.telephony.ims.feature.MmTelFeature", cl);
+            if (mmtel != null) {
+                Object key = XposedHelpers.getStaticObjectField(mmtel, "EXTRA_IS_USSD");
+                if (key instanceof String && b.getBoolean((String) key, false)) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private static void rejectImsSession(Object session) {
+        if (session == null) {
+            return;
+        }
+        try {
+            XposedHelpers.callMethod(session, "reject", IMS_CODE_USER_DECLINE);
+            return;
+        } catch (Throwable ignored) {
+        }
+        try {
+            XposedHelpers.callMethod(session, "terminate", IMS_CODE_USER_DECLINE);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void cancelIncomingUssd(Object phone) {
+        if (phone == null) {
+            return;
+        }
+        try {
+            Object ci = getRil(phone);
+            if (ci != null) {
+                XposedHelpers.callMethod(ci, "cancelPendingUssd", (Message) null);
+                return;
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            Object ct = fieldObj(phone, "mCT");
+            if (ct != null) {
+                XposedHelpers.callMethod(ct, "cancelUSSD");
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static byte[] cbPduFromMsg(Object arg) {
+        if (!(arg instanceof Message)) {
+            return null;
+        }
+        Object obj = ((Message) arg).obj;
+        if (obj instanceof byte[]) {
+            return (byte[]) obj;
+        }
+        if (obj != null) {
+            Object res = fieldObj(obj, "result");
+            if (res instanceof byte[]) {
+                return (byte[]) res;
+            }
+        }
+        return null;
+    }
+
+    private static int cbSerial(byte[] pdu) {
+        if (pdu == null || pdu.length < 2) {
+            return -1;
+        }
+        return ((pdu[0] & 0xff) << 8) | (pdu[1] & 0xff);
+    }
+
+    private static int cbMsgId(byte[] pdu) {
+        if (pdu == null || pdu.length < 4) {
+            return -1;
+        }
+        return ((pdu[2] & 0xff) << 8) | (pdu[3] & 0xff);
+    }
+
+    private static int cbDcs(byte[] pdu) {
+        if (pdu == null || pdu.length < 5) {
+            return -1;
+        }
+        return pdu[4] & 0xff;
     }
 
     private static SmsMessage getSms(Object[] args) {
