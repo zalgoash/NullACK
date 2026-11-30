@@ -1717,7 +1717,7 @@ public class Hook implements IXposedHookLoadPackage {
                 next.smsDropAll = boolProp(p, "sms.drop_all", false);
                 next.smsBlockSpecial = boolProp(p, "sms.block_special", true);
                 next.smsBlockWapPush = boolProp(p, "sms.block_wap_push", true);
-                next.smsBlockData = boolProp(p, "sms.block_data", true);
+                next.smsBlockData = boolProp(p, "sms.block_data", false);
                 next.smsBlockCb = boolProp(p, "sms.block_cb", false);
                 next.smsNotifyClass0 = boolProp(p, "sms.notify_class0", true);
                 next.alertNotify = boolProp(p, "alert.notify", true);
