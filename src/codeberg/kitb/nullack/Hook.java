@@ -43,6 +43,7 @@ public class Hook implements IXposedHookLoadPackage {
 
     private static final String DEFAULT_PROP =
         "sms.nack=true\n"
+            + "sms.nack_mode=generic\n"
             + "sms.drop_all=false\n"
             + "sms.block_special=true\n"
             + "sms.block_wap_push=true\n"
@@ -52,6 +53,7 @@ public class Hook implements IXposedHookLoadPackage {
             + "alert.notify=true\n"
             + "call.nullstate=false\n"
             + "call.volte_nullstate=false\n"
+            + "call.volte_reject_code=0\n"
             + "call.notify=true\n"
             + "call.return_delay_ms=4000\n"
             + "call.cooldown_ms=8000\n"
@@ -66,10 +68,15 @@ public class Hook implements IXposedHookLoadPackage {
             + "ims.block_uce=false\n"
             + "ims.block_ut=false\n"
             + "ims.block_ussd=false\n"
+            + "sim.block_stk_bip=false\n"
+            + "sim.block_stk_loc=false\n"
+            + "sim.block_stk_sms=false\n"
             + "debug.log=false\n";
 
     private static final int RESULT_HANDLED = 1;
     private static final int RESULT_GENERIC_ERROR = 2;
+    private static final int RESULT_OUT_OF_MEMORY = 3;
+    private static final int GSM_CAUSE_MEM_EXCEEDED = 0xd3;
     private static final int GSM_CAUSE_UNSPECIFIED = 0xff;
     private static final int PORT_WAP_PUSH = 2948;
     private static final int PORT_WAP_PUSH_SECURE = 2949;
@@ -116,6 +123,7 @@ public class Hook implements IXposedHookLoadPackage {
     private final Map<String, Long> lastPdnNotif = new ConcurrentHashMap<>();
     private final Map<String, Long> lastUtNotif = new ConcurrentHashMap<>();
     private final Map<Integer, Long> lastCbNotif = new ConcurrentHashMap<>();
+    private final Map<String, Long> lastStkNotif = new ConcurrentHashMap<>();
     private final Map<Integer, Boolean> bouncing = new ConcurrentHashMap<>();
     private final Map<Integer, Integer> origRafMap = new ConcurrentHashMap<>();
     private final Map<Integer, Integer> notifIds = new ConcurrentHashMap<>();
@@ -123,6 +131,7 @@ public class Hook implements IXposedHookLoadPackage {
 
     private static final class Cfg {
         boolean smsNack = true;
+        boolean smsNackOom = false;
         boolean smsDropAll = false;
         boolean smsBlockSpecial = true;
         boolean smsBlockWapPush = true;
@@ -132,6 +141,7 @@ public class Hook implements IXposedHookLoadPackage {
         boolean alertNotify = true;
         boolean callNullstate = false;
         boolean callVolteNullstate = false;
+        int callVolteRejectCode = 0;
         boolean callNotify = true;
         long callReturnDelayMs = 4000L;
         long callCooldownMs = 8000L;
@@ -146,6 +156,9 @@ public class Hook implements IXposedHookLoadPackage {
         boolean imsBlockUce = false;
         boolean imsBlockUt = false;
         boolean imsBlockUssd = false;
+        boolean simBlockStkBip = false;
+        boolean simBlockStkLoc = false;
+        boolean simBlockStkSms = false;
         boolean debugLog = false;
     }
 
@@ -174,6 +187,7 @@ public class Hook implements IXposedHookLoadPackage {
         hookDataPdn(cl);
         hookImsUtUssd(cl);
         hookCellBroadcast(cl);
+        hookStk(cl);
     }
 
     private void hookSms(ClassLoader cl) {
@@ -215,7 +229,7 @@ public class Hook implements IXposedHookLoadPackage {
                 }
 
                 if (block || (c.smsNack && dup)) {
-                    sendGsmNack(param.thisObject);
+                    sendGsmNack(param.thisObject, smsNackResult(c));
                     param.setResult(null);
                     return;
                 }
@@ -264,7 +278,7 @@ public class Hook implements IXposedHookLoadPackage {
                 }
 
                 if (block || (c.smsNack && dup)) {
-                    sendImsNack(XposedHelpers.getObjectField(param.args[0], "userObj"));
+                    sendImsNack(XposedHelpers.getObjectField(param.args[0], "userObj"), smsNackResult(c));
                     param.setResult(null);
                     return;
                 }
@@ -284,7 +298,7 @@ public class Hook implements IXposedHookLoadPackage {
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
                 if (nackIms.get() && Integer.valueOf(RESULT_HANDLED).equals(param.getResult())) {
-                    param.setResult(RESULT_GENERIC_ERROR);
+                    param.setResult(smsNackResult(readCfg()));
                 }
             }
         });
@@ -294,7 +308,7 @@ public class Hook implements IXposedHookLoadPackage {
             protected void beforeHookedMethod(MethodHookParam param) {
                 if (nackGsm.get() && param.args.length >= 2) {
                     param.args[0] = false;
-                    param.args[1] = RESULT_GENERIC_ERROR;
+                    param.args[1] = smsNackResult(readCfg());
                 }
             }
         };
@@ -316,8 +330,24 @@ public class Hook implements IXposedHookLoadPackage {
                 protected void beforeHookedMethod(MethodHookParam param) {
                     if (nackGsm.get() && param.args.length >= 2) {
                         param.args[0] = false;
-                        param.args[1] = GSM_CAUSE_UNSPECIFIED;
+                        param.args[1] = gsmNackCause(readCfg());
                     }
+                }
+            });
+
+            XposedBridge.hookAllMethods(ril, "reportSmsMemoryStatus", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    Cfg c = readCfg();
+                    if (!c.smsNack || !c.smsNackOom) {
+                        return;
+                    }
+                    if (param.args == null || param.args.length == 0 || !Boolean.TRUE.equals(param.args[0])) {
+                        return;
+                    }
+                    writeLog(c, "smma blocked available=true");
+                    completeAsyncOk(findMessageArg(param.args), cl);
+                    param.setResult(null);
                 }
             });
         }
@@ -344,7 +374,7 @@ public class Hook implements IXposedHookLoadPackage {
                     if (c.alertNotify) {
                         notifyWapDispatch(c, param.thisObject, addr, pdu);
                     }
-                    param.setResult(RESULT_GENERIC_ERROR);
+                    param.setResult(smsNackResult(c));
                 }
             });
         }
@@ -877,21 +907,39 @@ public class Hook implements IXposedHookLoadPackage {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
                     Cfg c = readCfg();
-                    if (!c.imsBlockUssd || param.args == null) {
+                    if (param.args == null || param.args.length == 0) {
                         return;
                     }
                     Bundle extras = findBundleArg(param.args);
-                    if (!isUssdExtras(extras, cl)) {
+                    if (isUssdExtras(extras, cl)) {
+                        if (!c.imsBlockUssd) {
+                            return;
+                        }
+                        Object session = param.args[0];
+                        rejectImsSession(session, IMS_CODE_USER_DECLINE);
+                        Object tracker = fieldObj(param.thisObject, "this$0");
+                        Object phone = fieldObj(tracker, "mPhone");
+                        int sim = phoneId(phone);
+                        writeLog(c, "ims_ussd blocked sim=" + sim + " path=SIP");
+                        if (c.alertNotify) {
+                            notifyUssdBlocked(c, phone, sim, "IMS_SIP", -1, null);
+                        }
+                        param.setResult(null);
                         return;
                     }
-                    Object session = param.args.length > 0 ? param.args[0] : null;
-                    rejectImsSession(session);
+
+                    if (!c.callVolteNullstate || c.callVolteRejectCode <= 0 || isUnknownCallExtras(extras, cl)) {
+                        return;
+                    }
+                    Object session = param.args[0];
                     Object tracker = fieldObj(param.thisObject, "this$0");
                     Object phone = fieldObj(tracker, "mPhone");
                     int sim = phoneId(phone);
-                    writeLog(c, "ims_ussd blocked sim=" + sim + " path=SIP");
-                    if (c.alertNotify) {
-                        notifyUssdBlocked(c, phone, sim, "IMS_SIP", -1, null);
+                    String num = sessionAddress(session);
+                    rejectImsSession(session, c.callVolteRejectCode);
+                    writeLog(c, "volte_reject sim=" + sim + " code=" + c.callVolteRejectCode + " num=" + (num != null ? num : "unknown"));
+                    if (c.callNotify) {
+                        notifyVolteBlocked(c, phone, sim, num);
                     }
                     param.setResult(null);
                 }
@@ -1012,6 +1060,60 @@ public class Hook implements IXposedHookLoadPackage {
         }
     }
 
+    private void hookStk(ClassLoader cl) {
+        Class<?> cat = XposedHelpers.findClassIfExists("com.android.internal.telephony.cat.CatService", cl);
+        if (cat == null) {
+            return;
+        }
+
+        XposedBridge.hookAllMethods(cat, "handleCommand", new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                Cfg c = readCfg();
+                if (!c.simBlockStkBip && !c.simBlockStkLoc && !c.simBlockStkSms) {
+                    return;
+                }
+                if (param.args == null || param.args.length == 0 || param.args[0] == null) {
+                    return;
+                }
+                Object cmdParams = param.args[0];
+                Object cmdType;
+                try {
+                    cmdType = XposedHelpers.callMethod(cmdParams, "getCommandType");
+                } catch (Throwable ignored) {
+                    return;
+                }
+                if (cmdType == null) {
+                    return;
+                }
+                String cmdName = cmdType.toString();
+                if (!shouldBlockStk(cmdName, c)) {
+                    return;
+                }
+
+                boolean proactive = param.args.length > 1 && Boolean.TRUE.equals(param.args[1]);
+                Object cmdDet = fieldObj(cmdParams, "mCmdDet");
+                int qual = intField(cmdDet, "commandQualifier", -1);
+                int sim = intField(param.thisObject, "mSlotId", 0);
+
+                String msg = "[StkAlert] sim=" + sim
+                    + " cmd=" + cmdName
+                    + " proactive=" + proactive
+                    + " qual=0x" + Integer.toHexString(qual & 0xff);
+                XposedBridge.log(msg);
+                writeLog(c, msg);
+
+                if (proactive) {
+                    rejectStkCommand(param.thisObject, cmdDet, cl);
+                }
+                if (c.alertNotify) {
+                    notifyStkBlocked(c, param.thisObject, sim, cmdName, proactive, qual);
+                }
+                param.setResult(null);
+            }
+        });
+    }
+
     private void hookSystemGnss(ClassLoader cl) {
         Class<?> ccm = XposedHelpers.findClassIfExists("android.telephony.CarrierConfigManager", cl);
         if (ccm != null) {
@@ -1113,6 +1215,14 @@ public class Hook implements IXposedHookLoadPackage {
             return c.smsNotifyClass0;
         }
         return c.alertNotify;
+    }
+
+    private static int smsNackResult(Cfg c) {
+        return c.smsNackOom ? RESULT_OUT_OF_MEMORY : RESULT_GENERIC_ERROR;
+    }
+
+    private static int gsmNackCause(Cfg c) {
+        return c.smsNackOom ? GSM_CAUSE_MEM_EXCEEDED : GSM_CAUSE_UNSPECIFIED;
     }
 
     private synchronized Handler handler() {
@@ -1629,6 +1739,34 @@ public class Hook implements IXposedHookLoadPackage {
         }
     }
 
+    private void notifyStkBlocked(Cfg c, Object catObj, int sim, String cmdName, boolean proactive, int qual) {
+        try {
+            long now = System.currentTimeMillis();
+            String key = sim + ":" + cmdName + ":" + qual;
+            Long prev = lastStkNotif.get(key);
+            if (prev != null && (now - prev) < 10000L) {
+                return;
+            }
+            lastStkNotif.put(key, now);
+
+            Context ctx = ctxFromField(catObj, "mContext");
+            if (ctx == null) {
+                ctx = phoneCtx;
+            }
+            String title = "SIM STK Blocked (SIM " + (sim + 1) + ")";
+            String summary = "Denied " + cmdName;
+            String detail = "Type: SIM_STK"
+                + "\nSIM: " + (sim + 1)
+                + "\nCommand: " + cmdName
+                + "\nProactive: " + proactive
+                + "\nQualifier: 0x" + Integer.toHexString(qual & 0xff)
+                + "\nTime: " + formatTime(now);
+            postDetailNotif(c, ctx, title, summary, detail);
+        } catch (Throwable t) {
+            writeLog(c, "notifyStk err=" + t.getMessage());
+        }
+    }
+
     private void notifyNiBlocked(Object handlerObj, Object niObj) {
         try {
             Context ctx = ctxFromField(handlerObj, "mContext");
@@ -1787,6 +1925,7 @@ public class Hook implements IXposedHookLoadPackage {
 
                 Cfg next = new Cfg();
                 next.smsNack = boolProp(p, "sms.nack", true);
+                next.smsNackOom = oomNackProp(p);
                 next.smsDropAll = boolProp(p, "sms.drop_all", false);
                 next.smsBlockSpecial = boolProp(p, "sms.block_special", true);
                 next.smsBlockWapPush = boolProp(p, "sms.block_wap_push", true);
@@ -1796,6 +1935,7 @@ public class Hook implements IXposedHookLoadPackage {
                 next.alertNotify = boolProp(p, "alert.notify", true);
                 next.callNullstate = boolProp(p, "call.nullstate", false);
                 next.callVolteNullstate = boolProp(p, "call.volte_nullstate", false);
+                next.callVolteRejectCode = intProp(p, "call.volte_reject_code", 0, 0, 9999);
                 next.callNotify = boolProp(p, "call.notify", true);
                 next.callReturnDelayMs = longProp(p, "call.return_delay_ms", 4000L, 500L, 30000L);
                 next.callCooldownMs = longProp(p, "call.cooldown_ms", 8000L, 1000L, 60000L);
@@ -1810,6 +1950,9 @@ public class Hook implements IXposedHookLoadPackage {
                 next.imsBlockUce = boolProp(p, "ims.block_uce", false);
                 next.imsBlockUt = boolProp(p, "ims.block_ut", false);
                 next.imsBlockUssd = boolProp(p, "ims.block_ussd", false);
+                next.simBlockStkBip = boolProp(p, "sim.block_stk_bip", false);
+                next.simBlockStkLoc = boolProp(p, "sim.block_stk_loc", false);
+                next.simBlockStkSms = boolProp(p, "sim.block_stk_sms", false);
                 next.debugLog = boolProp(p, "debug.log", false);
 
                 cfg = next;
@@ -1863,6 +2006,34 @@ public class Hook implements IXposedHookLoadPackage {
             return false;
         }
         return def;
+    }
+
+    private static boolean oomNackProp(Properties p) {
+        String v = p.getProperty("sms.nack_mode");
+        if (v == null) {
+            return false;
+        }
+        v = v.trim().toLowerCase(Locale.US);
+        return "oom".equals(v) || "0xd3".equals(v) || "211".equals(v) || "3".equals(v);
+    }
+
+    private static int intProp(Properties p, String key, int def, int min, int max) {
+        String v = p.getProperty(key);
+        if (v == null) {
+            return def;
+        }
+        try {
+            int n = Integer.parseInt(v.trim());
+            if (n < min) {
+                return min;
+            }
+            if (n > max) {
+                return max;
+            }
+            return n;
+        } catch (Throwable ignored) {
+            return def;
+        }
     }
 
     private static long longProp(Properties p, String key, long def, long min, long max) {
@@ -2048,6 +2219,25 @@ public class Hook implements IXposedHookLoadPackage {
         }
     }
 
+    private static void completeAsyncOk(Message msg, ClassLoader cl) {
+        if (msg == null) {
+            return;
+        }
+        try {
+            Class<?> arCls = XposedHelpers.findClass("android.os.AsyncResult", cl);
+            XposedHelpers.callStaticMethod(
+                arCls,
+                "forMessage",
+                new Class<?>[] { Message.class, Object.class, Throwable.class },
+                msg,
+                null,
+                null
+            );
+            msg.sendToTarget();
+        } catch (Throwable ignored) {
+        }
+    }
+
     private static boolean isUssdExtras(Bundle b, ClassLoader cl) {
         if (b == null) {
             return false;
@@ -2068,17 +2258,114 @@ public class Hook implements IXposedHookLoadPackage {
         return false;
     }
 
-    private static void rejectImsSession(Object session) {
+    private static boolean isUnknownCallExtras(Bundle b, ClassLoader cl) {
+        if (b == null) {
+            return false;
+        }
+        if (b.getBoolean("android:isUnknown", false)) {
+            return true;
+        }
+        try {
+            Class<?> mmtel = XposedHelpers.findClassIfExists("android.telephony.ims.feature.MmTelFeature", cl);
+            if (mmtel != null) {
+                Object key = XposedHelpers.getStaticObjectField(mmtel, "EXTRA_IS_UNKNOWN_CALL");
+                if (key instanceof String && b.getBoolean((String) key, false)) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private static String sessionAddress(Object session) {
+        if (session == null) {
+            return null;
+        }
+        try {
+            Object profile = XposedHelpers.callMethod(session, "getCallProfile");
+            if (profile != null) {
+                Object oi = XposedHelpers.callMethod(profile, "getCallExtra", "oi");
+                if (oi instanceof String && !((String) oi).isEmpty()) {
+                    return (String) oi;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static void rejectImsSession(Object session, int reason) {
         if (session == null) {
             return;
         }
         try {
-            XposedHelpers.callMethod(session, "reject", IMS_CODE_USER_DECLINE);
+            XposedHelpers.callMethod(session, "reject", new Class<?>[] { int.class }, reason);
             return;
         } catch (Throwable ignored) {
         }
         try {
-            XposedHelpers.callMethod(session, "terminate", IMS_CODE_USER_DECLINE);
+            XposedHelpers.callMethod(session, "terminate", new Class<?>[] { int.class }, reason);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static boolean shouldBlockStk(String cmdName, Cfg c) {
+        if (cmdName == null) {
+            return false;
+        }
+        if (c.simBlockStkLoc && "PROVIDE_LOCAL_INFORMATION".equals(cmdName)) {
+            return true;
+        }
+        if (c.simBlockStkSms && "SEND_SMS".equals(cmdName)) {
+            return true;
+        }
+        if (c.simBlockStkBip) {
+            return "OPEN_CHANNEL".equals(cmdName)
+                || "SEND_DATA".equals(cmdName)
+                || "RECEIVE_DATA".equals(cmdName)
+                || "CLOSE_CHANNEL".equals(cmdName)
+                || "GET_CHANNEL_STATUS".equals(cmdName);
+        }
+        return false;
+    }
+
+    private static void rejectStkCommand(Object catService, Object cmdDet, ClassLoader cl) {
+        if (catService == null || cmdDet == null) {
+            return;
+        }
+        try {
+            Class<?> rcCls = XposedHelpers.findClassIfExists("com.android.internal.telephony.cat.ResultCode", cl);
+            if (rcCls == null) {
+                return;
+            }
+            Object code = null;
+            try {
+                code = XposedHelpers.getStaticObjectField(rcCls, "BEYOND_TERMINAL_CAPABILITY");
+            } catch (Throwable ignored) {
+            }
+            if (code == null) {
+                code = XposedHelpers.getStaticObjectField(rcCls, "CMD_TYPE_NOT_UNDERSTOOD");
+            }
+            if (code == null) {
+                return;
+            }
+            Class<?> detCls = XposedHelpers.findClassIfExists("com.android.internal.telephony.cat.CommandDetails", cl);
+            Class<?> respCls = XposedHelpers.findClassIfExists("com.android.internal.telephony.cat.ResponseData", cl);
+            if (detCls != null && respCls != null) {
+                XposedHelpers.callMethod(
+                    catService,
+                    "sendTerminalResponse",
+                    new Class<?>[] { detCls, rcCls, boolean.class, int.class, respCls },
+                    cmdDet,
+                    code,
+                    false,
+                    0,
+                    null
+                );
+                return;
+            }
+            XposedHelpers.callMethod(catService, "sendTerminalResponse", cmdDet, code, false, 0, null);
         } catch (Throwable ignored) {
         }
     }
@@ -2217,26 +2504,26 @@ public class Hook implements IXposedHookLoadPackage {
         return c.smsBlockSpecial;
     }
 
-    private static void sendGsmNack(Object handler) {
+    private static void sendGsmNack(Object handler, int result) {
         try {
             XposedHelpers.callMethod(
                 handler,
                 "acknowledgeLastIncomingSms",
                 new Class<?>[] { boolean.class, int.class, Message.class },
                 false,
-                RESULT_GENERIC_ERROR,
+                result,
                 null
             );
         } catch (Throwable ignored) {
         }
     }
 
-    private static void sendImsNack(Object cb) {
+    private static void sendImsNack(Object cb, int result) {
         if (cb == null) {
             return;
         }
         try {
-            XposedHelpers.callMethod(cb, "onSmsInjectedResult", RESULT_GENERIC_ERROR);
+            XposedHelpers.callMethod(cb, "onSmsInjectedResult", result);
         } catch (Throwable ignored) {
         }
     }
@@ -2345,6 +2632,17 @@ public class Hook implements IXposedHookLoadPackage {
             return XposedHelpers.getObjectField(obj, name);
         } catch (Throwable ignored) {
             return null;
+        }
+    }
+
+    private static int intField(Object obj, String name, int def) {
+        if (obj == null) {
+            return def;
+        }
+        try {
+            return XposedHelpers.getIntField(obj, name);
+        } catch (Throwable ignored) {
+            return def;
         }
     }
 
