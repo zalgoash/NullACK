@@ -55,6 +55,7 @@ public class Hook implements IXposedHookLoadPackage {
             + "call.notify=true\n"
             + "call.return_delay_ms=4000\n"
             + "call.cooldown_ms=8000\n"
+            + "call.retry_delay_ms=500\n"
             + "net.block_2g=false\n"
             + "net.block_supl=false\n"
             + "net.block_eap_sim=false\n"
@@ -134,6 +135,7 @@ public class Hook implements IXposedHookLoadPackage {
         boolean callNotify = true;
         long callReturnDelayMs = 4000L;
         long callCooldownMs = 8000L;
+        long callRetryDelayMs = 500L;
         boolean netBlock2g = false;
         boolean netBlockSupl = false;
         boolean netBlockEapSim = false;
@@ -1164,7 +1166,8 @@ public class Hook implements IXposedHookLoadPackage {
         origRafMap.put(sim, origRaf);
 
         writeLog(c, "csfb sim=" + sim + " orig=" + origRaf + " lte=" + lteRaf);
-        setNetMode(c, ril, phone, lteRaf, MODE_LTE_ONLY, "lte");
+        int lteRetries = c.callRetryDelayMs > 0L ? 2 : 0;
+        setNetModeRetry(c, sim, now, true, ril, phone, lteRaf, MODE_LTE_ONLY, "lte", lteRetries, c.callRetryDelayMs);
 
         if (c.callNotify) {
             notifyBlocked(c, phone, sim, null, false);
@@ -1175,13 +1178,75 @@ public class Hook implements IXposedHookLoadPackage {
             int targetRaf = latest.netBlock2g ? strip2g(origRaf, cl) : origRaf;
             int restoreMode = modeFromRaf(cl, targetRaf);
             writeLog(latest, "restore sim=" + sim + " raf=" + targetRaf);
-            setNetMode(latest, ril, phone, targetRaf, restoreMode, "restore");
             bouncing.put(sim, false);
+            int restoreRetries = latest.callRetryDelayMs > 0L ? 2 : 0;
+            setNetModeRetry(latest, sim, now, false, ril, phone, targetRaf, restoreMode, "restore", restoreRetries, latest.callRetryDelayMs);
         }, c.callReturnDelayMs);
+    }
+
+    private boolean isBounceState(int sim, long bounceTs, boolean expectBouncing) {
+        return Long.valueOf(bounceTs).equals(lastBounce.get(sim))
+            && expectBouncing == Boolean.TRUE.equals(bouncing.get(sim));
+    }
+
+    private void setNetModeRetry(
+        Cfg c,
+        int sim,
+        long bounceTs,
+        boolean expectBouncing,
+        Object ril,
+        Object phone,
+        int raf,
+        int legacyMode,
+        String tag,
+        int retriesLeft,
+        long retryDelayMs
+    ) {
+        Message cb = null;
+        if (retriesLeft > 0 && retryDelayMs > 0L) {
+            Handler h = new Handler(Looper.getMainLooper(), msg -> {
+                try {
+                    Object ar = msg.obj;
+                    Object ex = ar != null ? XposedHelpers.getObjectField(ar, "exception") : null;
+                    writeLog(c, "reply " + tag + ":" + raf + " " + (ex == null ? "ok" : "err=" + ex));
+                    if (isDeviceInUse(ex) && isBounceState(sim, bounceTs, expectBouncing)) {
+                        handler().postDelayed(() -> {
+                            if (!isBounceState(sim, bounceTs, expectBouncing)) {
+                                return;
+                            }
+                            Cfg latest = readCfg();
+                            setNetModeRetry(
+                                latest,
+                                sim,
+                                bounceTs,
+                                expectBouncing,
+                                ril,
+                                phone,
+                                raf,
+                                legacyMode,
+                                tag,
+                                retriesLeft - 1,
+                                retryDelayMs
+                            );
+                        }, retryDelayMs);
+                    }
+                } catch (Throwable ignored) {
+                }
+                return true;
+            });
+            cb = Message.obtain(h);
+        } else if (c.debugLog) {
+            cb = replyMsg(c, tag + ":" + raf);
+        }
+        setNetMode(c, ril, phone, raf, legacyMode, tag, cb);
     }
 
     private void setNetMode(Cfg c, Object ril, Object phone, int raf, int legacyMode, String tag) {
         Message cb = c.debugLog ? replyMsg(c, tag + ":" + raf) : null;
+        setNetMode(c, ril, phone, raf, legacyMode, tag, cb);
+    }
+
+    private void setNetMode(Cfg c, Object ril, Object phone, int raf, int legacyMode, String tag, Message cb) {
         long token = Binder.clearCallingIdentity();
         try {
             if (Build.VERSION.SDK_INT >= 31 && ril != null) {
@@ -1239,6 +1304,14 @@ public class Hook implements IXposedHookLoadPackage {
         } finally {
             Binder.restoreCallingIdentity(token);
         }
+    }
+
+    private static boolean isDeviceInUse(Object ex) {
+        if (ex == null) {
+            return false;
+        }
+        String s = ex.toString();
+        return s != null && s.contains("DEVICE_IN_USE");
     }
 
     private void postDetailNotif(Cfg c, Context ctx, String title, String summary, String detail) {
@@ -1726,6 +1799,7 @@ public class Hook implements IXposedHookLoadPackage {
                 next.callNotify = boolProp(p, "call.notify", true);
                 next.callReturnDelayMs = longProp(p, "call.return_delay_ms", 4000L, 500L, 30000L);
                 next.callCooldownMs = longProp(p, "call.cooldown_ms", 8000L, 1000L, 60000L);
+                next.callRetryDelayMs = longProp(p, "call.retry_delay_ms", 500L, 0L, 5000L);
                 next.netBlock2g = boolProp(p, "net.block_2g", false);
                 next.netBlockSupl = boolProp(p, "net.block_supl", false);
                 next.netBlockEapSim = boolProp(p, "net.block_eap_sim", false);
